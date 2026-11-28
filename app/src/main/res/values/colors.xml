@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="kriya_primary">#4F46E5</color>
+    <color name="kriya_primary_dark">#3730A3</color>
+    <color name="kriya_accent">#06B6D4</color>
+    <color name="kriya_surface">#F8FAFC</color>
+</resources>

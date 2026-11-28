@@ -1,0 +1,393 @@
+package com.pavan.kriya.service
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.Toast
+
+data class UiNodeInfo(
+    val className: String,
+    val text: String,
+    val contentDescription: String,
+    val viewId: String,
+    val bounds: Rect,
+    val isClickable: Boolean,
+    val isEditable: Boolean,
+    val children: List<UiNodeInfo>
+)
+
+/**
+ * AccessibilityService enabling Kriya to inspect the active screen's UI tree,
+ * perform tap/type/scroll/back actions, and auto-tap WhatsApp's Send button
+ * after a prefilled chat is opened.
+ */
+class KriyaAccessibilityService : AccessibilityService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    var pendingSend: Boolean = false
+        private set
+
+    @Volatile
+    var isRecordingTeach: Boolean = false
+        private set
+
+    private val recordedTeachSteps = mutableListOf<String>()
+    private var lastTeachAppPkg: String? = null
+
+    private val sendTimeoutRunnable = Runnable {
+        if (pendingSend) {
+            pendingSend = false
+            Log.w(TAG, "Timed out after ${SEND_TIMEOUT_MS}ms waiting for WhatsApp Send button")
+            Toast.makeText(
+                applicationContext,
+                "Kriya: Couldn't find WhatsApp Send button within 8s. Please tap Send manually.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        Log.i(TAG, "KriyaAccessibilityService connected")
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        pendingSend = false
+        mainHandler.removeCallbacksAndMessages(null)
+        Log.i(TAG, "KriyaAccessibilityService destroyed")
+        super.onDestroy()
+    }
+
+    override fun onInterrupt() {
+        pendingSend = false
+        mainHandler.removeCallbacks(sendTimeoutRunnable)
+        Log.w(TAG, "KriyaAccessibilityService interrupted")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
+
+        if (isRecordingTeach && pkg != "com.pavan.kriya" && pkg != "com.android.systemui") {
+            recordTeachEvent(event, pkg)
+        }
+
+        if (!pendingSend) return
+        if (pkg != WHATSAPP_PACKAGE && pkg != WHATSAPP_BUSINESS_PACKAGE) return
+
+        val eventType = event.eventType
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            return
+        }
+
+        Log.d(TAG, "WhatsApp event received: type=$eventType pkg=$pkg")
+
+        if (tryTapWhatsAppSendButton(event)) {
+            clearPendingSend()
+            Log.i(TAG, "WhatsApp Send button clicked; pendingSend cleared")
+        }
+    }
+
+    /**
+     * Arms [pendingSend] for 8 seconds to tap WhatsApp's Send button after the chat opens.
+     */
+    fun requestWhatsAppSend(timeoutMs: Long = SEND_TIMEOUT_MS) {
+        mainHandler.removeCallbacks(sendTimeoutRunnable)
+        pendingSend = true
+        mainHandler.postDelayed(sendTimeoutRunnable, timeoutMs)
+        Log.d(TAG, "pendingSend set to true (timeout=${timeoutMs}ms)")
+    }
+
+    fun clearPendingSend() {
+        pendingSend = false
+        mainHandler.removeCallbacks(sendTimeoutRunnable)
+    }
+
+    fun startTeachRecording() {
+        recordedTeachSteps.clear()
+        lastTeachAppPkg = null
+        isRecordingTeach = true
+        Log.i(TAG, "Teach Mode recording started")
+    }
+
+    fun stopTeachRecording(): String {
+        isRecordingTeach = false
+        val steps = recordedTeachSteps.toMutableList()
+        if (steps.isNotEmpty() && steps.last() != "done") {
+            steps.add("done")
+        }
+        val script = steps.joinToString("; ")
+        Log.i(TAG, "Teach Mode recording stopped: \"$script\"")
+        return script
+    }
+
+    private fun recordTeachEvent(event: AccessibilityEvent, pkg: String) {
+        if (lastTeachAppPkg != pkg) {
+            lastTeachAppPkg = pkg
+            val label = runCatching {
+                val ai = packageManager.getApplicationInfo(pkg, 0)
+                packageManager.getApplicationLabel(ai).toString()
+            }.getOrNull()
+            if (!label.isNullOrBlank()) {
+                val openStep = "open $label"
+                if (recordedTeachSteps.lastOrNull() != openStep) {
+                    recordedTeachSteps.add(openStep)
+                }
+            }
+        }
+
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val src = event.source
+                val label = (src?.text?.toString()
+                    ?: src?.contentDescription?.toString()
+                    ?: event.text?.firstOrNull()?.toString()).orEmpty().trim()
+                if (label.isNotEmpty() && label.length <= 40) {
+                    val step = "tap $label"
+                    if (recordedTeachSteps.lastOrNull() != step) {
+                        recordedTeachSteps.add(step)
+                        Log.d(TAG, "Teach recorded: $step")
+                    }
+                }
+            }
+
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val typed = event.text?.firstOrNull()?.toString()?.trim().orEmpty()
+                if (typed.isNotEmpty()) {
+                    val step = "type $typed"
+                    if (recordedTeachSteps.lastOrNull()?.startsWith("type ") == true) {
+                        recordedTeachSteps[recordedTeachSteps.lastIndex] = step
+                    } else {
+                        recordedTeachSteps.add(step)
+                    }
+                    Log.d(TAG, "Teach recorded: $step")
+                }
+            }
+        }
+    }
+
+    fun dumpUiTree(): UiNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        return buildNodeInfo(root)
+    }
+
+    fun tapNodeByViewId(viewId: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val matches = root.findAccessibilityNodeInfosByViewId(viewId) ?: return false
+        for (node in matches) {
+            if (performClickOrParentClick(node)) return true
+        }
+        return false
+    }
+
+    fun tapNodeByTextOrDesc(query: String, exact: Boolean = false): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = findNode(root) { node ->
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            if (exact) {
+                text.equals(query, ignoreCase = true) || desc.equals(query, ignoreCase = true)
+            } else {
+                text.contains(query, ignoreCase = true) || desc.contains(query, ignoreCase = true)
+            }
+        } ?: return false
+        return performClickOrParentClick(target)
+    }
+
+    fun tapAt(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun longPressAt(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 650L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun swipeScroll(forward: Boolean): Boolean {
+        val dm = resources.displayMetrics
+        val cx = dm.widthPixels / 2f
+        val startY = if (forward) dm.heightPixels * 0.72f else dm.heightPixels * 0.28f
+        val endY = if (forward) dm.heightPixels * 0.28f else dm.heightPixels * 0.72f
+        val path = Path().apply {
+            moveTo(cx, startY)
+            lineTo(cx, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 300L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun typeText(node: AccessibilityNodeInfo, text: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    fun scroll(forward: Boolean): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val scrollable = findNode(root) { it.isScrollable } ?: return false
+        val action = if (forward) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        return scrollable.performAction(action)
+    }
+
+    fun pressBack(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
+    fun pressHome(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    private fun tryTapWhatsAppSendButton(event: AccessibilityEvent?): Boolean {
+        val roots = collectWhatsAppRoots(event)
+        if (roots.isEmpty()) {
+            Log.d(TAG, "No WhatsApp root window available yet")
+            return false
+        }
+
+        val sendIds = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send")
+        for (root in roots) {
+            // 1. Search by WhatsApp Send button view ID
+            for (id in sendIds) {
+                val nodes = root.findAccessibilityNodeInfosByViewId(id)
+                if (!nodes.isNullOrEmpty()) {
+                    for (node in nodes) {
+                        if (node.isVisibleToUser && node.isEnabled) {
+                            Log.d(TAG, "Found WhatsApp Send button by viewId: $id")
+                            if (performClickOrParentClick(node)) return true
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: search by contentDescription "Send"
+            val sendNode = findNode(root) { node ->
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                node.isVisibleToUser && node.isEnabled && desc.equals("Send", ignoreCase = true)
+            }
+            if (sendNode != null) {
+                Log.d(TAG, "Found WhatsApp Send button by contentDescription=\"Send\"")
+                if (performClickOrParentClick(sendNode)) return true
+            }
+        }
+
+        return false
+    }
+
+    private fun collectWhatsAppRoots(event: AccessibilityEvent?): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+
+        rootInActiveWindow?.let { active ->
+            val activePkg = active.packageName?.toString()
+            if (activePkg == WHATSAPP_PACKAGE || activePkg == WHATSAPP_BUSINESS_PACKAGE) {
+                roots.add(active)
+            }
+        }
+
+        windows?.forEach { window ->
+            if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val winRoot = window.root ?: return@forEach
+                val winPkg = winRoot.packageName?.toString()
+                if ((winPkg == WHATSAPP_PACKAGE || winPkg == WHATSAPP_BUSINESS_PACKAGE) &&
+                    roots.none { it == winRoot }
+                ) {
+                    roots.add(winRoot)
+                }
+            }
+        }
+
+        event?.source?.let { src ->
+            var top = src
+            while (top.parent != null) {
+                top = top.parent
+            }
+            val srcPkg = top.packageName?.toString()
+            if ((srcPkg == WHATSAPP_PACKAGE || srcPkg == WHATSAPP_BUSINESS_PACKAGE) &&
+                roots.none { it == top }
+            ) {
+                roots.add(top)
+            }
+        }
+
+        return roots
+    }
+
+    private fun performClickOrParentClick(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable && current.isEnabled) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+        }
+        return false
+    }
+
+    private fun findNode(
+        root: AccessibilityNodeInfo,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
+        if (predicate(root)) return root
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            findNode(child, predicate)?.let { return it }
+        }
+        return null
+    }
+
+    private fun buildNodeInfo(node: AccessibilityNodeInfo): UiNodeInfo {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val children = mutableListOf<UiNodeInfo>()
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { children.add(buildNodeInfo(it)) }
+        }
+        return UiNodeInfo(
+            className = node.className?.toString().orEmpty(),
+            text = node.text?.toString().orEmpty(),
+            contentDescription = node.contentDescription?.toString().orEmpty(),
+            viewId = node.viewIdResourceName.orEmpty(),
+            bounds = rect,
+            isClickable = node.isClickable,
+            isEditable = node.isEditable,
+            children = children
+        )
+    }
+
+    companion object {
+        private const val TAG = "Kriya"
+        private const val WHATSAPP_PACKAGE = "com.whatsapp"
+        private const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
+        private const val SEND_TIMEOUT_MS = 8_000L
+
+        @Volatile
+        var instance: KriyaAccessibilityService? = null
+            private set
+    }
+}

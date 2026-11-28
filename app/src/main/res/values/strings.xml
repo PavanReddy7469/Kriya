@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kriya</string>
+    <string name="accessibility_service_label">Kriya Screen Agent</string>
+    <string name="accessibility_service_description">Allows Kriya to read on-screen UI elements and perform taps, typing, scrolling, and sending WhatsApp messages offline on your device.</string>
+    <string name="bubble_notification_channel_name">Kriya Floating Assistant</string>
+    <string name="bubble_notification_title">Kriya is active</string>
+    <string name="bubble_notification_text">Tap the floating bubble to run a command</string>
+</resources>
