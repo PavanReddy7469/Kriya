@@ -6,8 +6,15 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [SkillEntity::class, TaskHistoryEntity::class, ContactAliasEntity::class],
-    version = 4,
+    entities = [
+        SkillEntity::class,
+        TaskHistoryEntity::class,
+        ContactAliasEntity::class,
+        FavoriteEntity::class,
+        FactEntity::class,
+        RoutineEntity::class
+    ],
+    version = 5,
     exportSchema = false
 )
 abstract class KriyaDatabase : RoomDatabase() {
@@ -15,6 +22,8 @@ abstract class KriyaDatabase : RoomDatabase() {
     abstract fun skillDao(): SkillDao
     abstract fun taskHistoryDao(): TaskHistoryDao
     abstract fun contactAliasDao(): ContactAliasDao
+    abstract fun memoryDao(): MemoryDao
+    abstract fun routineDao(): RoutineDao
 
     companion object {
         @Volatile

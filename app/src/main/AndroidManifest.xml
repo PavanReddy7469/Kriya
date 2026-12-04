@@ -124,6 +124,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- Scheduled routine reminder receiver -->
+        <receiver
+            android:name=".service.RoutineAlarmReceiver"
+            android:exported="false" />
+
         <!-- Quick Settings Tile -->
         <service
             android:name=".service.KriyaTileService"

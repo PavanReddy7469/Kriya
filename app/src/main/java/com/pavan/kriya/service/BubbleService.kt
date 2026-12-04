@@ -50,6 +50,10 @@ import com.pavan.kriya.agent.ScriptedBrain
 import com.pavan.kriya.agent.TaskPlanner
 import com.pavan.kriya.data.AppResolver
 import com.pavan.kriya.data.CrashLogger
+import com.pavan.kriya.data.MemoryRepository
+import com.pavan.kriya.data.MemoryTeachResult
+import com.pavan.kriya.data.RoutineEntity
+import com.pavan.kriya.data.RoutineRepository
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
@@ -81,6 +85,8 @@ class BubbleService : Service() {
     private lateinit var appResolver: AppResolver
     private lateinit var skillRepository: SkillRepository
     private lateinit var historyRepository: TaskHistoryRepository
+    private lateinit var memoryRepository: MemoryRepository
+    private lateinit var routineRepository: RoutineRepository
     private lateinit var speechHelper: OfflineSpeechHelper
     private lateinit var voiceFeedback: VoiceFeedback
 
@@ -90,6 +96,10 @@ class BubbleService : Service() {
     private var mediaKeyLongPressed = false
     private var onHeadsetChangedUi: ((Boolean) -> Unit)? = null
     private var lastCommandWasVoice = false
+    private var creatingRoutineName: String? = null
+    private val creatingRoutineSteps = mutableListOf<String>()
+    private var missingMemoryKeyToSave: String? = null
+    private var pendingTaskAfterMemory: String? = null
 
     private var bubbleView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -115,6 +125,9 @@ class BubbleService : Service() {
         appResolver = AppResolver(applicationContext)
         skillRepository = SkillRepository(applicationContext)
         historyRepository = TaskHistoryRepository(applicationContext)
+        memoryRepository = MemoryRepository(applicationContext)
+        routineRepository = RoutineRepository(applicationContext)
+        serviceScope.launch { routineRepository.ensureStarterRoutines() }
         speechHelper = OfflineSpeechHelper(applicationContext)
         voiceFeedback = VoiceFeedback(applicationContext)
         headsetCallback = HeadsetAudioHelper.registerHeadsetCallback(applicationContext) { hasHeadset ->
@@ -174,6 +187,19 @@ class BubbleService : Service() {
                 val task = intent.getStringExtra(EXTRA_TASK_TEXT)?.trim()
                 if (!task.isNullOrEmpty()) {
                     handleExternalCommand(task)
+                }
+            }
+            ACTION_RUN_ROUTINE -> {
+                val routineName = intent.getStringExtra(EXTRA_ROUTINE_NAME)?.trim()
+                if (!routineName.isNullOrEmpty()) {
+                    serviceScope.launch {
+                        val routine = routineRepository.findByTrigger(routineName)
+                        if (routine != null) {
+                            runRoutine(routine, usedVoice = false)
+                        } else {
+                            Toast.makeText(applicationContext, "Routine \"$routineName\" not found", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             }
         }
@@ -723,15 +749,159 @@ class BubbleService : Service() {
             val cmdText = inputBox.text?.toString().orEmpty().trim()
             if (cmdText.isEmpty()) return
 
-            val phase1 = CommandParser.parse(cmdText) { appName ->
-                appResolver.resolve(appName) != null
-            }
-            if (phase1 is ParsedCommand.Unknown) {
-                launchAgentOrWarn(cmdText)
+            // A. If waiting for a missing memory value (e.g. "What is your playlist?")
+            missingMemoryKeyToSave?.let { key ->
+                val answer = cmdText
+                val originalTask = pendingTaskAfterMemory
+                missingMemoryKeyToSave = null
+                pendingTaskAfterMemory = null
+                serviceScope.launch {
+                    when (val memRes = memoryRepository.saveFavorite(key, answer)) {
+                        is MemoryTeachResult.Saved -> {
+                            statusText.text = memRes.confirmation
+                            if (fromVoice) voiceFeedback.speak(memRes.confirmation)
+                            inputBox.setText("")
+                            if (!originalTask.isNullOrBlank()) {
+                                val resolved = memoryRepository.resolvePlaceholders(originalTask)
+                                removePanel()
+                                launchAgentOrWarn(resolved)
+                            }
+                        }
+                        is MemoryTeachResult.Refused -> {
+                            statusText.text = memRes.reason
+                            if (fromVoice) voiceFeedback.speak(memRes.reason)
+                        }
+                        else -> Unit
+                    }
+                }
                 return
             }
 
-            handleOutcome(actionExecutor.handleCommand(cmdText), cmdText, fromVoice)
+            // B. If currently creating a routine step-by-step
+            creatingRoutineName?.let { rName ->
+                if (cmdText.equals("done", ignoreCase = true) || cmdText.equals("save", ignoreCase = true)) {
+                    val steps = creatingRoutineSteps.toList()
+                    creatingRoutineName = null
+                    creatingRoutineSteps.clear()
+                    if (steps.isEmpty()) {
+                        statusText.text = "Routine cancelled (no steps added)."
+                        inputBox.setText("")
+                        return
+                    }
+                    serviceScope.launch {
+                        routineRepository.createOrUpdateRoutine(rName, steps)
+                        val msg = "Saved routine \"$rName\" (${steps.size} steps)"
+                        statusText.text = msg
+                        if (fromVoice) voiceFeedback.speak(msg)
+                        inputBox.setText("")
+                    }
+                } else {
+                    creatingRoutineSteps.add(cmdText)
+                    val msg = "Routine \"$rName\" step ${creatingRoutineSteps.size}: $cmdText (add next or say 'done')"
+                    statusText.text = msg
+                    if (fromVoice) voiceFeedback.speak("Added step ${creatingRoutineSteps.size}")
+                    inputBox.setText("")
+                }
+                return
+            }
+
+            // C. Start creating a new routine ("create routine good morning")
+            val createRoutineMatch = Regex("""^create\s+routine\s+(.+)$""", RegexOption.IGNORE_CASE)
+                .matchEntire(cmdText)
+            if (createRoutineMatch != null) {
+                val rName = createRoutineMatch.groupValues[1].trim()
+                if (rName.isNotEmpty()) {
+                    creatingRoutineName = rName
+                    creatingRoutineSteps.clear()
+                    val msg = "Creating routine \"$rName\". Add steps one by one, then say 'done'."
+                    statusText.text = msg
+                    if (fromVoice) voiceFeedback.speak(msg)
+                    inputBox.setText("")
+                    return
+                }
+            }
+
+            // D. Schedule routine ("run good morning every day at 7:00")
+            val scheduleMatch = Regex(
+                """^(?:run\s+)?(.+?)\s+every\s+day\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$""",
+                RegexOption.IGNORE_CASE
+            ).matchEntire(cmdText)
+            if (scheduleMatch != null) {
+                val rName = scheduleMatch.groupValues[1].trim()
+                var hour = scheduleMatch.groupValues[2].toIntOrNull() ?: 7
+                val min = scheduleMatch.groupValues[3].toIntOrNull() ?: 0
+                val mer = scheduleMatch.groupValues[4].lowercase()
+                if (mer == "pm" && hour in 1..11) hour += 12
+                if (mer == "am" && hour == 12) hour = 0
+
+                serviceScope.launch {
+                    val routine = routineRepository.findByTrigger(rName)
+                    if (routine == null) {
+                        statusText.text = "Routine \"$rName\" not found"
+                    } else {
+                        val updated = routine.copy(scheduleHour = hour, scheduleMinute = min)
+                        routineRepository.updateRoutine(updated)
+                        RoutineScheduler.scheduleDaily(applicationContext, updated, hour, min)
+                        val msg = "Scheduled \"${routine.name}\" daily at %02d:%02d".format(hour, min)
+                        statusText.text = msg
+                        if (fromVoice) voiceFeedback.speak(msg)
+                        inputBox.setText("")
+                    }
+                }
+                return
+            }
+
+            // E. Memory teach command ("remember that...", "my playlist is...", "amma means Mom")
+            serviceScope.launch {
+                when (val memRes = memoryRepository.tryTeachFromCommand(cmdText)) {
+                    is MemoryTeachResult.Saved -> {
+                        statusText.text = memRes.confirmation
+                        if (fromVoice) voiceFeedback.speak(memRes.confirmation)
+                        inputBox.setText("")
+                        return@launch
+                    }
+                    is MemoryTeachResult.Refused -> {
+                        statusText.text = memRes.reason
+                        if (fromVoice) voiceFeedback.speak(memRes.reason)
+                        inputBox.setText("")
+                        return@launch
+                    }
+                    MemoryTeachResult.NotMemoryCommand -> Unit
+                }
+
+                // F. Routine trigger ("good morning", "run good morning")
+                val matchedRoutine = routineRepository.findByTrigger(cmdText)
+                if (matchedRoutine != null) {
+                    inputBox.setText("")
+                    removePanel()
+                    runRoutine(matchedRoutine, usedVoice = fromVoice)
+                    return@launch
+                }
+
+                // G. Check for missing favorite ("play my playlist" with none saved)
+                val missingKey = memoryRepository.findMissingFavoriteKey(cmdText)
+                if (missingKey != null) {
+                    missingMemoryKeyToSave = missingKey
+                    pendingTaskAfterMemory = cmdText
+                    val askMsg = "What is your ${missingKey.removePrefix("my ").trim()}?"
+                    statusText.text = askMsg
+                    if (fromVoice) voiceFeedback.speak(askMsg)
+                    inputBox.setText("")
+                    return@launch
+                }
+
+                // H. Apply personal memory placeholders before Phase 1 / Skills / Planner
+                val resolvedCmd = memoryRepository.resolvePlaceholders(cmdText)
+                val phase1 = CommandParser.parse(resolvedCmd) { appName ->
+                    appResolver.resolve(appName) != null
+                }
+                if (phase1 is ParsedCommand.Unknown) {
+                    launchAgentOrWarn(resolvedCmd)
+                    return@launch
+                }
+
+                handleOutcome(actionExecutor.handleCommand(resolvedCmd), resolvedCmd, fromVoice)
+            }
         }
 
         confirmBtn.setOnClickListener {
@@ -1314,6 +1484,273 @@ class BubbleService : Service() {
         removeAgentOverlay()
     }
 
+    private enum class RoutineFailureChoice { RETRY, SKIP, STOP }
+
+    private fun runRoutine(routine: RoutineEntity, usedVoice: Boolean) {
+        if (activeAgentJob?.isActive == true) {
+            Toast.makeText(applicationContext, "Kriya is busy", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val steps = routine.stepList()
+        if (steps.isEmpty()) {
+            Toast.makeText(applicationContext, "Routine \"${routine.name}\" has no steps", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#E60F172A"))
+                setStroke(dp(1), Color.parseColor("#F59E0B"))
+            }
+            elevation = dp(8).toFloat()
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val stepText = TextView(this).apply {
+            text = "Routine: ${routine.name} (0/${steps.size})"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val stopBtn = Button(this).apply {
+            text = "Stop"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#DC2626"))
+            setOnClickListener { stopAgentLoop() }
+        }
+        topRow.addView(stepText)
+        topRow.addView(stopBtn)
+        overlay.addView(topRow)
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        overlay.addView(actionRow)
+
+        val overlayParams = WindowManager.LayoutParams(
+            dp(310),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(48)
+        }
+
+        agentOverlayView = overlay
+        windowManager.addView(overlay, overlayParams)
+
+        val agentExecutor = AgentActionExecutor(applicationContext)
+        val planner = TaskPlanner(applicationContext)
+        activePlanner = planner
+
+        activeAgentJob = serviceScope.launch {
+            val startMs = System.currentTimeMillis()
+            if (usedVoice) voiceFeedback.speak("Running ${routine.name}")
+            try {
+                for (i in steps.indices) {
+                    val rawStep = steps[i]
+                    val resolvedStep = memoryRepository.resolvePlaceholders(rawStep)
+                    var doneWithStep = false
+
+                    while (!doneWithStep) {
+                        stepText.text = "Routine: ${routine.name} (${i + 1}/${steps.size})\n$resolvedStep"
+                        val lower = resolvedStep.lowercase()
+
+                        // Pause / wait step
+                        if (lower.startsWith("wait ") || lower.startsWith("pause ")) {
+                            val ms = resolvedStep.substringAfter(" ").trim().toLongOrNull() ?: 1000L
+                            delay(ms.coerceIn(100L, 10_000L))
+                            doneWithStep = true
+                            continue
+                        }
+
+                        // Phase 1 command check
+                        val phase1 = CommandParser.parse(resolvedStep) { appName ->
+                            appResolver.resolve(appName) != null
+                        }
+                        var stepError: String? = null
+
+                        if (phase1 !is ParsedCommand.Unknown) {
+                            when (val outcome = actionExecutor.handleCommand(resolvedStep)) {
+                                is ExecutionOutcome.Executed -> {
+                                    when (val res = outcome.result) {
+                                        is ActionResult.Success -> doneWithStep = true
+                                        is ActionResult.Failure -> stepError = res.reason
+                                    }
+                                }
+                                is ExecutionOutcome.NeedsConfirmation -> {
+                                    val decision = CompletableDeferred<Boolean>()
+                                    stepText.text = outcome.pending.summary
+                                    actionRow.removeAllViews()
+                                    val okBtn = Button(this@BubbleService).apply {
+                                        text = "Confirm"
+                                        setTextColor(Color.WHITE)
+                                        setBackgroundColor(Color.parseColor("#16A34A"))
+                                        setOnClickListener {
+                                            actionRow.visibility = View.GONE
+                                            if (!decision.isCompleted) decision.complete(true)
+                                        }
+                                    }
+                                    val noBtn = Button(this@BubbleService).apply {
+                                        text = "Skip"
+                                        setTextColor(Color.WHITE)
+                                        setBackgroundColor(Color.parseColor("#64748B"))
+                                        setOnClickListener {
+                                            actionRow.visibility = View.GONE
+                                            if (!decision.isCompleted) decision.complete(false)
+                                        }
+                                    }
+                                    actionRow.addView(okBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                                    actionRow.addView(noBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                                    actionRow.visibility = View.VISIBLE
+                                    if (decision.await()) {
+                                        val res = outcome.pending.execute()
+                                        if (res is ActionResult.Success) doneWithStep = true
+                                        else if (res is ActionResult.Failure) stepError = res.reason
+                                    } else {
+                                        doneWithStep = true
+                                    }
+                                }
+                                else -> stepError = "Needs manual selection"
+                            }
+                        } else {
+                            // Skill -> ScriptedBrain -> Planner
+                            val script = if (resolvedStep.contains(";")) {
+                                resolvedStep
+                            } else {
+                                val skill = skillRepository.findMatchingSkill(resolvedStep)
+                                if (skill != null) {
+                                    skill.resolvedScript
+                                } else if (LlmManager.isReady()) {
+                                    val planned = planner.plan(resolvedStep)
+                                    if (planned.isSuccess) planned.getOrThrow()
+                                    else {
+                                        stepError = planned.exceptionOrNull()?.localizedMessage ?: "Planning failed"
+                                        ""
+                                    }
+                                } else {
+                                    stepError = "Load the AI model first"
+                                    ""
+                                }
+                            }
+
+                            if (stepError == null && script.isNotEmpty()) {
+                                val preferredPkg = agentExecutor.findMentionedApp(script)?.packageName
+                                    ?: agentExecutor.findMentionedApp(resolvedStep)?.packageName
+                                val loop = AgentLoop(
+                                    brain = ScriptedBrain.fromScript(script),
+                                    executor = agentExecutor
+                                )
+                                activeAgentLoop = loop
+                                val res = loop.run(
+                                    task = resolvedStep,
+                                    onStatusUpdate = { st ->
+                                        stepText.text = "Routine: ${routine.name} (${i + 1}/${steps.size})\n$st"
+                                    },
+                                    onConfirmSensitiveTap = { label ->
+                                        val decision = CompletableDeferred<Boolean>()
+                                        stepText.text = "Confirm tapping \"$label\"?"
+                                        actionRow.removeAllViews()
+                                        val okBtn = Button(this@BubbleService).apply {
+                                            text = "Confirm"
+                                            setTextColor(Color.WHITE)
+                                            setBackgroundColor(Color.parseColor("#16A34A"))
+                                            setOnClickListener {
+                                                actionRow.visibility = View.GONE
+                                                if (!decision.isCompleted) decision.complete(true)
+                                            }
+                                        }
+                                        val noBtn = Button(this@BubbleService).apply {
+                                            text = "Cancel"
+                                            setTextColor(Color.WHITE)
+                                            setBackgroundColor(Color.parseColor("#DC2626"))
+                                            setOnClickListener {
+                                                actionRow.visibility = View.GONE
+                                                if (!decision.isCompleted) decision.complete(false)
+                                            }
+                                        }
+                                        actionRow.addView(okBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                                        actionRow.addView(noBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                                        actionRow.visibility = View.VISIBLE
+                                        decision.await()
+                                    },
+                                    onBeforeScreenRead = {
+                                        agentOverlayView?.visibility = View.GONE
+                                        delay(600L)
+                                    },
+                                    onAfterScreenRead = {
+                                        agentOverlayView?.visibility = View.VISIBLE
+                                    },
+                                    initialPreferredPackage = preferredPkg
+                                )
+                                when (res) {
+                                    is AgentLoopResult.Completed -> doneWithStep = true
+                                    is AgentLoopResult.Failed -> stepError = res.reason
+                                    is AgentLoopResult.Stopped -> return@launch
+                                }
+                            }
+                        }
+
+                        if (!doneWithStep && stepError != null) {
+                            val choice = CompletableDeferred<RoutineFailureChoice>()
+                            stepText.text = "Step failed: $stepError"
+                            actionRow.removeAllViews()
+                            listOf(
+                                "Retry" to RoutineFailureChoice.RETRY,
+                                "Skip" to RoutineFailureChoice.SKIP,
+                                "Stop" to RoutineFailureChoice.STOP
+                            ).forEach { (btnLabel, valChoice) ->
+                                val btn = Button(this@BubbleService).apply {
+                                    text = btnLabel
+                                    setTextColor(Color.WHITE)
+                                    setBackgroundColor(Color.parseColor("#334155"))
+                                    setOnClickListener {
+                                        actionRow.visibility = View.GONE
+                                        if (!choice.isCompleted) choice.complete(valChoice)
+                                    }
+                                }
+                                actionRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                            }
+                            actionRow.visibility = View.VISIBLE
+                            when (choice.await()) {
+                                RoutineFailureChoice.RETRY -> Unit
+                                RoutineFailureChoice.SKIP -> doneWithStep = true
+                                RoutineFailureChoice.STOP -> return@launch
+                            }
+                        }
+                    }
+                    delay(500L)
+                }
+
+                val elapsed = System.currentTimeMillis() - startMs
+                historyRepository.record(routine.name, steps.joinToString("; "), "Routine completed", elapsed)
+                if (usedVoice) voiceFeedback.speak("Done")
+                Toast.makeText(applicationContext, "Routine \"${routine.name}\" complete", Toast.LENGTH_SHORT).show()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                CrashLogger.recordCrash(applicationContext, "Routine:${routine.name}", t)
+                Toast.makeText(applicationContext, "Routine error: ${t.localizedMessage}", Toast.LENGTH_LONG).show()
+            } finally {
+                activePlanner = null
+                activeAgentLoop = null
+                removeAgentOverlay()
+            }
+        }
+    }
+
     private fun removeAgentOverlay() {
         agentOverlayView?.let { runCatching { windowManager.removeView(it) } }
         agentOverlayView = null
@@ -1397,7 +1834,9 @@ class BubbleService : Service() {
         const val ACTION_OPEN_COMMAND_BOX = "com.pavan.kriya.ACTION_OPEN_COMMAND_BOX"
         const val ACTION_ASK_KRIYA = "com.pavan.kriya.ACTION_ASK_KRIYA"
         const val ACTION_RUN_TASK = "com.pavan.kriya.ACTION_RUN_TASK"
+        const val ACTION_RUN_ROUTINE = "com.pavan.kriya.ACTION_RUN_ROUTINE"
         const val EXTRA_TASK_TEXT = "extra_task_text"
+        const val EXTRA_ROUTINE_NAME = "extra_routine_name"
 
         @Volatile
         var isRunning: Boolean = false

@@ -26,7 +26,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -75,12 +78,17 @@ import com.pavan.kriya.actions.SimChoice
 import com.pavan.kriya.agent.LlmManager
 import com.pavan.kriya.agent.ModelStatus
 import com.pavan.kriya.data.CrashLogger
+import com.pavan.kriya.data.MemoryRepository
+import com.pavan.kriya.data.MemoryTeachResult
 import com.pavan.kriya.data.PermissionHelper
+import com.pavan.kriya.data.RoutineEntity
+import com.pavan.kriya.data.RoutineRepository
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.service.BubbleService
+import com.pavan.kriya.service.RoutineScheduler
 import com.pavan.kriya.ui.theme.KriyaTheme
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -137,6 +145,18 @@ fun KriyaSetupScreen() {
     val savedSkills by skillRepo.observeAll().collectAsState(initial = emptyList())
     val historyRepo = remember { TaskHistoryRepository(context.applicationContext) }
     val historyItems by historyRepo.observeRecent().collectAsState(initial = emptyList())
+    val memoryRepo = remember { MemoryRepository(context.applicationContext) }
+    val favorites by memoryRepo.observeFavorites().collectAsState(initial = emptyList())
+    val facts by memoryRepo.observeFacts().collectAsState(initial = emptyList())
+    val aliases by memoryRepo.observeAliases().collectAsState(initial = emptyList())
+    val routineRepo = remember { RoutineRepository(context.applicationContext) }
+    val routines by routineRepo.observeAll().collectAsState(initial = emptyList())
+
+    var editingRoutine by remember { mutableStateOf<RoutineEntity?>(null) }
+
+    LaunchedEffect(Unit) {
+        routineRepo.ensureStarterRoutines()
+    }
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -379,6 +399,127 @@ fun KriyaSetupScreen() {
         )
     }
 
+    editingRoutine?.let { routine ->
+        var rName by remember(routine.id) { mutableStateOf(routine.name) }
+        var rSteps by remember(routine.id) { mutableStateOf(routine.stepList()) }
+        var newStepText by remember(routine.id) { mutableStateOf("") }
+        var schedTimeText by remember(routine.id) {
+            mutableStateOf(
+                if (routine.scheduleHour != null && routine.scheduleMinute != null) {
+                    "%02d:%02d".format(routine.scheduleHour, routine.scheduleMinute)
+                } else {
+                    ""
+                }
+            )
+        }
+
+        AlertDialog(
+            onDismissRequest = { editingRoutine = null },
+            title = { Text("Edit Routine") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = rName,
+                        onValueChange = { rName = it },
+                        label = { Text("Routine name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = schedTimeText,
+                        onValueChange = { schedTimeText = it },
+                        label = { Text("Daily reminder (HH:MM, optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Steps (${rSteps.size}):", style = MaterialTheme.typography.labelLarge)
+                    rSteps.forEachIndexed { idx, step ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${idx + 1}. $step",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            if (idx > 0) {
+                                TextButton(onClick = {
+                                    val mutable = rSteps.toMutableList()
+                                    val tmp = mutable[idx - 1]
+                                    mutable[idx - 1] = mutable[idx]
+                                    mutable[idx] = tmp
+                                    rSteps = mutable
+                                }) { Text("↑") }
+                            }
+                            if (idx < rSteps.lastIndex) {
+                                TextButton(onClick = {
+                                    val mutable = rSteps.toMutableList()
+                                    val tmp = mutable[idx + 1]
+                                    mutable[idx + 1] = mutable[idx]
+                                    mutable[idx] = tmp
+                                    rSteps = mutable
+                                }) { Text("↓") }
+                            }
+                            TextButton(onClick = {
+                                rSteps = rSteps.toMutableList().apply { removeAt(idx) }
+                            }) { Text("✕", color = Color(0xFFDC2626)) }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newStepText,
+                            onValueChange = { newStepText = it },
+                            label = { Text("Add step") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = {
+                            val clean = newStepText.trim()
+                            if (clean.isNotEmpty()) {
+                                rSteps = rSteps + clean
+                                newStepText = ""
+                            }
+                        }) { Text("Add") }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val timeParts = schedTimeText.trim().split(":")
+                    val h = timeParts.getOrNull(0)?.toIntOrNull()?.takeIf { it in 0..23 }
+                    val m = timeParts.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..59 }
+                    val updated = routine.copy(
+                        name = rName.trim().ifBlank { routine.name },
+                        triggers = rName.trim().lowercase().ifBlank { routine.triggers },
+                        stepsSerialized = RoutineEntity.serializeSteps(rSteps),
+                        scheduleHour = h,
+                        scheduleMinute = m
+                    )
+                    coroutineScope.launch {
+                        routineRepo.updateRoutine(updated)
+                        if (h != null && m != null) {
+                            RoutineScheduler.scheduleDaily(context, updated, h, m)
+                        } else {
+                            RoutineScheduler.cancel(context, updated.id, updated.name)
+                        }
+                    }
+                    editingRoutine = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingRoutine = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -402,6 +543,18 @@ fun KriyaSetupScreen() {
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.PlayArrow, contentDescription = "Routines") },
+                    label = { Text("Routines") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.Star, contentDescription = "Memory") },
+                    label = { Text("Memory") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
                     label = { Text("Settings") }
                 )
@@ -824,13 +977,263 @@ fun KriyaSetupScreen() {
                                                 }
                                             }
                                         ) {
-                                            Text("Save as skill")
+                                            Text("Skill")
                                         }
+                                    }
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                routineRepo.createOrUpdateRoutine(
+                                                    name = item.taskText.take(24),
+                                                    steps = listOf(item.taskText)
+                                                )
+                                                Toast.makeText(context, "Saved as routine", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    ) {
+                                        Text("Routine")
                                     }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            2 -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Routines (${routines.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                routines.forEach { routine ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = routine.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            val sched = if (routine.scheduleHour != null && routine.scheduleMinute != null) {
+                                " • Daily %02d:%02d".format(routine.scheduleHour, routine.scheduleMinute)
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = "${routine.stepList().size} step(s)$sched: ${routine.stepList().joinToString(" → ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Button(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        val runIntent = Intent(context, BubbleService::class.java).apply {
+                                            action = BubbleService.ACTION_RUN_ROUTINE
+                                            putExtra(BubbleService.EXTRA_ROUTINE_NAME, routine.name)
+                                        }
+                                        ContextCompat.startForegroundService(context, runIntent)
+                                        Toast.makeText(context, "Starting ${routine.name}", Toast.LENGTH_SHORT).show()
+                                    }
+                                ) { Text("Run now") }
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { editingRoutine = routine }
+                                ) { Text("Edit") }
+                                TextButton(onClick = {
+                                    coroutineScope.launch {
+                                        RoutineScheduler.cancel(context, routine.id, routine.name)
+                                        routineRepo.deleteRoutine(routine.id)
+                                    }
+                                }) { Text("Delete", color = Color(0xFFDC2626)) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            3 -> {
+                var newKey by remember { mutableStateOf("") }
+                var newValue by remember { mutableStateOf("") }
+                var newFact by remember { mutableStateOf("") }
+                var memoryMsg by remember { mutableStateOf<String?>(null) }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .padding(16.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Personal Memory (Offline)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    memoryMsg?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Add Favorite (e.g. my playlist → Chill Mix)", style = MaterialTheme.typography.titleSmall)
+                            OutlinedTextField(
+                                value = newKey,
+                                onValueChange = { newKey = it },
+                                label = { Text("Key (e.g. my music app)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = newValue,
+                                onValueChange = { newValue = it },
+                                label = { Text("Value (e.g. Spotify)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    if (newKey.isNotBlank() && newValue.isNotBlank()) {
+                                        coroutineScope.launch {
+                                            when (val res = memoryRepo.saveFavorite(newKey, newValue)) {
+                                                is MemoryTeachResult.Saved -> {
+                                                    memoryMsg = res.confirmation
+                                                    newKey = ""
+                                                    newValue = ""
+                                                }
+                                                is MemoryTeachResult.Refused -> memoryMsg = res.reason
+                                                else -> Unit
+                                            }
+                                        }
+                                    }
+                                }
+                            ) { Text("Save Favorite") }
+                        }
+                    }
+
+                    Text("Favorites (${favorites.size})", style = MaterialTheme.typography.titleSmall)
+                    favorites.forEach { fav ->
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(fav.key, fontWeight = FontWeight.SemiBold)
+                                    Text(fav.value, style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(onClick = {
+                                    coroutineScope.launch { memoryRepo.deleteFavorite(fav.key) }
+                                }) { Text("Delete", color = Color(0xFFDC2626)) }
+                            }
+                        }
+                    }
+
+                    Text("Aliases (${aliases.size})", style = MaterialTheme.typography.titleSmall)
+                    aliases.forEach { alias ->
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${alias.nickname} → ${alias.contactName}", fontWeight = FontWeight.SemiBold)
+                                    if (alias.phoneNumber.isNotBlank()) {
+                                        Text(alias.phoneNumber, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                                TextButton(onClick = {
+                                    coroutineScope.launch { memoryRepo.deleteAlias(alias.nickname) }
+                                }) { Text("Delete", color = Color(0xFFDC2626)) }
+                            }
+                        }
+                    }
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Facts (${facts.size})", style = MaterialTheme.typography.titleSmall)
+                            OutlinedTextField(
+                                value = newFact,
+                                onValueChange = { newFact = it },
+                                label = { Text("Add fact (e.g. amma's number is for WhatsApp only)") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    if (newFact.isNotBlank()) {
+                                        coroutineScope.launch {
+                                            when (val res = memoryRepo.saveFact(newFact)) {
+                                                is MemoryTeachResult.Saved -> {
+                                                    memoryMsg = res.confirmation
+                                                    newFact = ""
+                                                }
+                                                is MemoryTeachResult.Refused -> memoryMsg = res.reason
+                                                else -> Unit
+                                            }
+                                        }
+                                    }
+                                }
+                            ) { Text("Save Fact") }
+                        }
+                    }
+
+                    facts.forEach { fact ->
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(fact.factText, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = {
+                                    coroutineScope.launch { memoryRepo.deleteFact(fact.id) }
+                                }) { Text("Delete", color = Color(0xFFDC2626)) }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            coroutineScope.launch {
+                                memoryRepo.clearAllMemory()
+                                memoryMsg = "Cleared all memory"
+                            }
+                        }
+                    ) { Text("Clear all memory") }
                 }
             }
 

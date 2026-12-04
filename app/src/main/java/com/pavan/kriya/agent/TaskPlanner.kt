@@ -7,6 +7,7 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.pavan.kriya.data.AppResolver
+import com.pavan.kriya.data.MemoryRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
@@ -70,8 +71,14 @@ class TaskPlanner(private val context: Context) {
                 } else {
                     ""
                 }
+                val topFavs = MemoryRepository(context).getTopFavorites(5)
+                val memoryLine = if (topFavs.isNotEmpty()) {
+                    "Memory: ${topFavs.joinToString(", ") { "${it.key}=${it.value}" }}\n"
+                } else {
+                    ""
+                }
 
-                val firstReply = conv.sendMessageAsync("${appsLine}Intent: $intent\nTask: $task").toList().joinToString("")
+                val firstReply = conv.sendMessageAsync("${appsLine}${memoryLine}Intent: $intent\nTask: $task").toList().joinToString("")
                 Log.d(TAG, "RAW planner: $firstReply")
 
                 val firstPlan = extractAndValidatePlan(firstReply)
