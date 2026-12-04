@@ -2,6 +2,8 @@ package com.pavan.kriya.data
 
 import android.content.Context
 import android.provider.ContactsContract
+import android.util.Log
+import kotlinx.coroutines.runBlocking
 
 data class ContactMatch(
     val displayName: String,
@@ -18,6 +20,10 @@ class ContactResolver(private val context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    private val aliasDao by lazy {
+        KriyaDatabase.getInstance(context).contactAliasDao()
+    }
+
     fun getAllAliases(): Map<String, String> {
         val merged = DEFAULT_ALIASES.toMutableMap()
         prefs.all.forEach { (k, v) ->
@@ -25,14 +31,31 @@ class ContactResolver(private val context: Context) {
                 merged[k.lowercase()] = v
             }
         }
+        runCatching {
+            runBlocking { aliasDao.getAll() }.forEach { entity ->
+                merged[entity.nickname.lowercase()] = entity.contactName
+            }
+        }
         return merged
     }
 
-    fun setAlias(nickname: String, targetContactName: String) {
+    fun setAlias(nickname: String, targetContactName: String, phoneNumber: String = "") {
         val key = nickname.trim().lowercase()
         val value = targetContactName.trim()
         if (key.isNotEmpty() && value.isNotEmpty()) {
             prefs.edit().putString(key, value).apply()
+            runCatching {
+                runBlocking {
+                    aliasDao.insert(
+                        ContactAliasEntity(
+                            nickname = key,
+                            contactName = value,
+                            phoneNumber = phoneNumber
+                        )
+                    )
+                }
+            }
+            Log.i("Kriya", "Saved contact alias: \"$key\" -> \"$value\"")
         }
     }
 
@@ -41,40 +64,75 @@ class ContactResolver(private val context: Context) {
         return getAllAliases()[normalized] ?: query.trim()
     }
 
-    /**
-     * Resolves a contact query (or its alias) to the best matching ContactMatch.
-     */
     fun resolve(query: String): ContactMatch? {
+        return resolveAll(query).firstOrNull()
+    }
+
+    /**
+     * Resolves a contact query (or its alias, or spoken/raw digits) to all matching contacts
+     * deduplicated by normalized phone number.
+     */
+    fun resolveAll(query: String): List<ContactMatch> {
         val raw = query.trim()
-        if (raw.isEmpty()) return null
+        if (raw.isEmpty()) return emptyList()
+
+        // 1. Check direct phone number or spoken digits ("call 98xxxxxxxx" / "call nine eight...")
+        parsePhoneNumberOrSpokenDigits(raw)?.let { digits ->
+            return listOf(ContactMatch(displayName = digits, phoneNumber = digits))
+        }
+
+        // 2. Check Room alias with exact saved phone number
+        val normalizedKey = raw.lowercase()
+        val roomAlias = runCatching { runBlocking { aliasDao.findByNickname(normalizedKey) } }.getOrNull()
+        if (roomAlias != null && roomAlias.phoneNumber.isNotBlank()) {
+            return listOf(ContactMatch(roomAlias.contactName, roomAlias.phoneNumber))
+        }
 
         val aliased = resolveAlias(raw)
         val candidates = listOf(aliased, raw).distinctBy { it.lowercase() }
 
         val contacts = queryAllPhoneContacts()
-        if (contacts.isEmpty()) return null
+        if (contacts.isEmpty()) return emptyList()
 
+        val matched = mutableListOf<ContactMatch>()
         for (candidate in candidates) {
             val lower = candidate.lowercase()
-            // 1. Exact match (case-insensitive)
-            contacts.firstOrNull { it.displayName.equals(candidate, ignoreCase = true) }
-                ?.let { return it }
-
-            // 2. Starts-with match
-            contacts.firstOrNull { it.displayName.lowercase().startsWith(lower) }
-                ?.let { return it }
-
-            // 3. Word-boundary or substring match
-            contacts.firstOrNull { it.displayName.lowercase().contains(lower) }
-                ?.let { return it }
+            val exact = contacts.filter { it.displayName.equals(candidate, ignoreCase = true) }
+            val starts = contacts.filter { it.displayName.lowercase().startsWith(lower) }
+            val contains = contacts.filter { it.displayName.lowercase().contains(lower) }
+            matched.addAll(exact)
+            matched.addAll(starts)
+            matched.addAll(contains)
+            if (matched.isNotEmpty()) break
         }
 
-        // 4. If query itself looks like a phone number, return directly
+        return matched.distinctBy { it.phoneNumber.filter { ch -> ch.isDigit() }.takeLast(10) }
+    }
+
+    fun getTopContacts(limit: Int = 6): List<ContactMatch> {
+        return queryAllPhoneContacts()
+            .distinctBy { it.phoneNumber.filter { ch -> ch.isDigit() }.takeLast(10) }
+            .take(limit)
+    }
+
+    private fun parsePhoneNumberOrSpokenDigits(raw: String): String? {
+        val wordToDigit = mapOf(
+            "zero" to '0', "oh" to '0', "one" to '1', "two" to '2',
+            "three" to '3', "four" to '4', "five" to '5', "six" to '6',
+            "seven" to '7', "eight" to '8', "nine" to '9'
+        )
+        val tokens = raw.lowercase().split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (tokens.size >= 7 && tokens.all { it in wordToDigit || it.all { ch -> ch.isDigit() } }) {
+            val spokenDigits = tokens.joinToString("") { tok ->
+                wordToDigit[tok]?.toString() ?: tok
+            }
+            if (spokenDigits.length >= 7) return spokenDigits
+        }
+
         val digitsOnly = raw.filter { it.isDigit() || it == '+' }
-        if (digitsOnly.count { it.isDigit() } >= 7) {
-            return ContactMatch(displayName = raw, phoneNumber = digitsOnly)
+        if (digitsOnly.count { it.isDigit() } >= 7 && raw.none { it.isLetter() }) {
+            return digitsOnly
         }
-
         return null
     }
 

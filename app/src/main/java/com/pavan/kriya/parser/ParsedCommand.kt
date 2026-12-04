@@ -1,5 +1,21 @@
 package com.pavan.kriya.parser
 
+enum class RedialType {
+    LAST_CALL,
+    LAST_MISSED,
+    LAST_INCOMING
+}
+
+enum class CallControlAction {
+    SPEAKER_ON,
+    SPEAKER_OFF,
+    MUTE,
+    UNMUTE,
+    END_CALL,
+    ANSWER,
+    REJECT
+}
+
 /**
  * Structured representation of an offline user command parsed by [CommandParser].
  */
@@ -11,7 +27,16 @@ sealed class ParsedCommand {
     ) : ParsedCommand()
 
     data class CallContact(
-        val contactQuery: String
+        val contactQuery: String,
+        val simQuery: String? = null
+    ) : ParsedCommand()
+
+    data class Redial(
+        val type: RedialType
+    ) : ParsedCommand()
+
+    data class CallControl(
+        val action: CallControlAction
     ) : ParsedCommand()
 
     data class SendSms(

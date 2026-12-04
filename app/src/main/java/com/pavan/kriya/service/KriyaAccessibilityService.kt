@@ -12,6 +12,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
+import com.pavan.kriya.data.CrashLogger
 
 data class UiNodeInfo(
     val className: String,
@@ -79,28 +80,35 @@ class KriyaAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Battery optimization: no-op immediately when no task/teach/send is active
+        if (!isRecordingTeach && !pendingSend) return
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
 
-        if (isRecordingTeach && pkg != "com.pavan.kriya" && pkg != "com.android.systemui") {
-            recordTeachEvent(event, pkg)
-        }
+        try {
+            val pkg = event.packageName?.toString() ?: return
 
-        if (!pendingSend) return
-        if (pkg != WHATSAPP_PACKAGE && pkg != WHATSAPP_BUSINESS_PACKAGE) return
+            if (isRecordingTeach && pkg != "com.pavan.kriya" && pkg != "com.android.systemui") {
+                recordTeachEvent(event, pkg)
+            }
 
-        val eventType = event.eventType
-        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        ) {
-            return
-        }
+            if (!pendingSend) return
+            if (pkg != WHATSAPP_PACKAGE && pkg != WHATSAPP_BUSINESS_PACKAGE) return
 
-        Log.d(TAG, "WhatsApp event received: type=$eventType pkg=$pkg")
+            val eventType = event.eventType
+            if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            ) {
+                return
+            }
 
-        if (tryTapWhatsAppSendButton(event)) {
-            clearPendingSend()
-            Log.i(TAG, "WhatsApp Send button clicked; pendingSend cleared")
+            Log.d(TAG, "WhatsApp event received: type=$eventType pkg=$pkg")
+
+            if (tryTapWhatsAppSendButton(event)) {
+                clearPendingSend()
+                Log.i(TAG, "WhatsApp Send button clicked; pendingSend cleared")
+            }
+        } catch (t: Throwable) {
+            CrashLogger.recordCrash(applicationContext, "AccessibilityEvent", t)
         }
     }
 

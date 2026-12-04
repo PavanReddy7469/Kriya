@@ -5,10 +5,16 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [SkillEntity::class], version = 2, exportSchema = false)
+@Database(
+    entities = [SkillEntity::class, TaskHistoryEntity::class, ContactAliasEntity::class],
+    version = 4,
+    exportSchema = false
+)
 abstract class KriyaDatabase : RoomDatabase() {
 
     abstract fun skillDao(): SkillDao
+    abstract fun taskHistoryDao(): TaskHistoryDao
+    abstract fun contactAliasDao(): ContactAliasDao
 
     companion object {
         @Volatile

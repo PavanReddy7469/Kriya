@@ -1,13 +1,18 @@
 package com.pavan.kriya.actions
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.AlarmClock
+import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
@@ -15,6 +20,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.pavan.kriya.data.SimHelper
+import com.pavan.kriya.parser.CallControlAction
 import com.pavan.kriya.service.KriyaAccessibilityService
 
 sealed class ActionResult {
@@ -46,15 +52,50 @@ object IntentActions {
         }
     }
 
-    fun callContact(context: Context, displayName: String, phoneNumber: String): ActionResult {
+    @SuppressLint("MissingPermission")
+    fun callContact(
+        context: Context,
+        displayName: String,
+        phoneNumber: String,
+        subscriptionId: Int? = null
+    ): ActionResult {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE)
             != PackageManager.PERMISSION_GRANTED
         ) {
             return ActionResult.Failure("Phone call permission not granted")
         }
 
-        val intent = Intent(Intent.ACTION_CALL).apply {
-            data = Uri.parse("tel:${Uri.encode(phoneNumber)}")
+        val telUri = Uri.parse("tel:${Uri.encode(phoneNumber)}")
+        Log.i(TAG, "Placing call to $displayName ($phoneNumber) subId=$subscriptionId")
+
+        // Try TelecomManager.placeCall with specific SIM PhoneAccountHandle when subscriptionId is set
+        if (subscriptionId != null && subscriptionId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            val handle = findPhoneAccountHandleForSubId(context, telecom, subscriptionId)
+            if (telecom != null && handle != null) {
+                return try {
+                    val extras = Bundle().apply {
+                        putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+                    }
+                    telecom.placeCall(telUri, extras)
+                    ActionResult.Success("Calling $displayName ($phoneNumber)")
+                } catch (e: Exception) {
+                    Log.w(TAG, "TelecomManager.placeCall failed (${e.message}); falling back to ACTION_CALL")
+                    launchActionCallIntent(context, displayName, phoneNumber, telUri)
+                }
+            }
+        }
+
+        return launchActionCallIntent(context, displayName, phoneNumber, telUri)
+    }
+
+    private fun launchActionCallIntent(
+        context: Context,
+        displayName: String,
+        phoneNumber: String,
+        telUri: Uri
+    ): ActionResult {
+        val intent = Intent(Intent.ACTION_CALL, telUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return try {
@@ -62,6 +103,116 @@ object IntentActions {
             ActionResult.Success("Calling $displayName ($phoneNumber)")
         } catch (e: Exception) {
             ActionResult.Failure("Could not place call: ${e.localizedMessage}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun findPhoneAccountHandleForSubId(
+        context: Context,
+        telecom: TelecomManager?,
+        subscriptionId: Int
+    ): android.telecom.PhoneAccountHandle? {
+        if (telecom == null) return null
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+        val accounts = runCatching { telecom.callCapablePhoneAccounts }.getOrNull().orEmpty()
+        val sims = SimHelper.getActiveSims(context)
+        val slotIndex = sims.firstOrNull { it.subscriptionId == subscriptionId }?.slotIndex
+        return accounts.firstOrNull { handle ->
+            handle.id.contains(subscriptionId.toString())
+        } ?: if (slotIndex != null && slotIndex in accounts.indices) {
+            accounts[slotIndex]
+        } else {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun performCallControl(context: Context, action: CallControlAction): ActionResult {
+        Log.i(TAG, "performCallControl: $action")
+        val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val acc = KriyaAccessibilityService.instance
+
+        return when (action) {
+            CallControlAction.ANSWER -> {
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS)
+                    == PackageManager.PERMISSION_GRANTED && telecom != null
+                ) {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        telecom.acceptRingingCall()
+                        return ActionResult.Success("Answered call")
+                    }
+                }
+                if (acc?.tapNodeByTextOrDesc("Answer") == true || acc?.tapNodeByTextOrDesc("Accept") == true) {
+                    ActionResult.Success("Answered call")
+                } else {
+                    ActionResult.Failure("Could not answer call")
+                }
+            }
+
+            CallControlAction.END_CALL, CallControlAction.REJECT -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS)
+                    == PackageManager.PERMISSION_GRANTED && telecom != null
+                ) {
+                    val ended = runCatching {
+                        @Suppress("DEPRECATION")
+                        telecom.endCall()
+                    }.getOrDefault(false)
+                    if (ended) {
+                        val label = if (action == CallControlAction.REJECT) "Rejected call" else "Ended call"
+                        return ActionResult.Success(label)
+                    }
+                }
+                val tapped = acc?.tapNodeByTextOrDesc("End") == true ||
+                    acc?.tapNodeByTextOrDesc("Decline") == true ||
+                    acc?.tapNodeByTextOrDesc("Reject") == true
+                if (tapped) {
+                    ActionResult.Success(if (action == CallControlAction.REJECT) "Rejected call" else "Ended call")
+                } else {
+                    ActionResult.Failure("Could not ${action.name.lowercase()} call")
+                }
+            }
+
+            CallControlAction.SPEAKER_ON -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && audio != null) {
+                    val speaker = audio.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null && audio.setCommunicationDevice(speaker)) {
+                        return ActionResult.Success("Speaker on")
+                    }
+                }
+                @Suppress("DEPRECATION")
+                audio?.let { it.isSpeakerphoneOn = true }
+                acc?.tapNodeByTextOrDesc("Speaker")
+                ActionResult.Success("Speaker on")
+            }
+
+            CallControlAction.SPEAKER_OFF -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && audio != null) {
+                    runCatching { audio.clearCommunicationDevice() }
+                }
+                @Suppress("DEPRECATION")
+                audio?.let { it.isSpeakerphoneOn = false }
+                ActionResult.Success("Speaker off")
+            }
+
+            CallControlAction.MUTE -> {
+                audio?.isMicrophoneMute = true
+                acc?.tapNodeByTextOrDesc("Mute")
+                ActionResult.Success("Muted")
+            }
+
+            CallControlAction.UNMUTE -> {
+                audio?.isMicrophoneMute = false
+                acc?.tapNodeByTextOrDesc("Mute")
+                ActionResult.Success("Unmuted")
+            }
         }
     }
 

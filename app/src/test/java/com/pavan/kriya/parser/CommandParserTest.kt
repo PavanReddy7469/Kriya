@@ -36,6 +36,30 @@ class CommandParserTest {
             ParsedCommand.CallContact("Ravi Kumar"),
             CommandParser.parse("dial Ravi Kumar")
         )
+        assertEquals(
+            ParsedCommand.CallContact("amma", simQuery = "sim 2"),
+            CommandParser.parse("call amma from sim 2")
+        )
+        assertEquals(
+            ParsedCommand.CallContact("9876543210"),
+            CommandParser.parse("call 9876543210")
+        )
+        assertEquals(
+            ParsedCommand.Redial(RedialType.LAST_CALL),
+            CommandParser.parse("call back")
+        )
+        assertEquals(
+            ParsedCommand.Redial(RedialType.LAST_MISSED),
+            CommandParser.parse("call the last missed call")
+        )
+        assertEquals(
+            ParsedCommand.CallControl(CallControlAction.SPEAKER_ON),
+            CommandParser.parse("speaker on")
+        )
+        assertEquals(
+            ParsedCommand.CallControl(CallControlAction.END_CALL),
+            CommandParser.parse("end call")
+        )
     }
 
     @Test

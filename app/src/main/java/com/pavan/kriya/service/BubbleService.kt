@@ -11,11 +11,15 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceCallback
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -28,6 +32,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import com.pavan.kriya.MainActivity
 import com.pavan.kriya.R
 import com.pavan.kriya.actions.ActionExecutor
@@ -44,9 +49,15 @@ import com.pavan.kriya.agent.ScreenReader
 import com.pavan.kriya.agent.ScriptedBrain
 import com.pavan.kriya.agent.TaskPlanner
 import com.pavan.kriya.data.AppResolver
+import com.pavan.kriya.data.CrashLogger
+import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SkillRepository
+import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.parser.CommandParser
 import com.pavan.kriya.parser.ParsedCommand
+import com.pavan.kriya.voice.HeadsetAudioHelper
+import com.pavan.kriya.voice.OfflineSpeechHelper
+import com.pavan.kriya.voice.VoiceFeedback
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,9 +80,21 @@ class BubbleService : Service() {
     private lateinit var actionExecutor: ActionExecutor
     private lateinit var appResolver: AppResolver
     private lateinit var skillRepository: SkillRepository
+    private lateinit var historyRepository: TaskHistoryRepository
+    private lateinit var speechHelper: OfflineSpeechHelper
+    private lateinit var voiceFeedback: VoiceFeedback
+
+    private var headsetCallback: AudioDeviceCallback? = null
+    private var mediaSession: MediaSession? = null
+    private var mediaKeyDownJob: Job? = null
+    private var mediaKeyLongPressed = false
+    private var onHeadsetChangedUi: ((Boolean) -> Unit)? = null
+    private var lastCommandWasVoice = false
 
     private var bubbleView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    private var fadeBubbleJob: Job? = null
+    private var longPressJob: Job? = null
 
     private var commandPanelView: View? = null
     private var commandPanelParams: WindowManager.LayoutParams? = null
@@ -91,6 +114,13 @@ class BubbleService : Service() {
         actionExecutor = ActionExecutor(applicationContext)
         appResolver = AppResolver(applicationContext)
         skillRepository = SkillRepository(applicationContext)
+        historyRepository = TaskHistoryRepository(applicationContext)
+        speechHelper = OfflineSpeechHelper(applicationContext)
+        voiceFeedback = VoiceFeedback(applicationContext)
+        headsetCallback = HeadsetAudioHelper.registerHeadsetCallback(applicationContext) { hasHeadset ->
+            onHeadsetChangedUi?.invoke(hasHeadset)
+        }
+        setupMediaSession()
         isRunning = true
 
         createNotificationChannel()
@@ -106,28 +136,196 @@ class BubbleService : Service() {
         }
 
         if (Settings.canDrawOverlays(this)) {
-            showBubble()
+            val hiddenUntil = SettingsStore.getBubbleHiddenUntilMs(this)
+            if (System.currentTimeMillis() >= hiddenUntil) {
+                showBubble()
+            }
         } else {
             stopSelf()
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_OPEN_COMMAND_BOX -> {
+                SettingsStore.setBubbleHiddenUntilMs(this, 0L)
+                if (bubbleView == null && Settings.canDrawOverlays(this)) {
+                    showBubble()
+                }
+                showCommandPanel()
+            }
+            ACTION_ASK_KRIYA -> {
+                val reply = RemoteInput.getResultsFromIntent(intent)
+                    ?.getCharSequence(KEY_TEXT_REPLY)
+                    ?.toString()
+                    ?.trim()
+                // Refresh notification to clear inline-reply spinner
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIFICATION_ID, buildNotification())
+                if (!reply.isNullOrEmpty()) {
+                    handleExternalCommand(reply)
+                }
+            }
+            ACTION_RUN_TASK -> {
+                val task = intent.getStringExtra(EXTRA_TASK_TEXT)?.trim()
+                if (!task.isNullOrEmpty()) {
+                    handleExternalCommand(task)
+                }
+            }
         }
         return START_STICKY
+    }
+
+    private fun handleExternalCommand(cmdText: String) {
+        try {
+            val phase1 = CommandParser.parse(cmdText) { appName ->
+                appResolver.resolve(appName) != null
+            }
+            if (phase1 !is ParsedCommand.Unknown) {
+                when (val outcome = actionExecutor.handleCommand(cmdText)) {
+                    is ExecutionOutcome.Executed -> {
+                        when (val res = outcome.result) {
+                            is ActionResult.Success -> {
+                                Toast.makeText(applicationContext, res.message, Toast.LENGTH_SHORT).show()
+                                serviceScope.launch {
+                                    historyRepository.record(cmdText, "Phase 1", res.message, 0L)
+                                }
+                                return
+                            }
+                            is ActionResult.Failure -> Unit // Fall back to AI planner
+                        }
+                    }
+                    is ExecutionOutcome.NeedsConfirmation,
+                    is ExecutionOutcome.NeedsSimChoice,
+                    is ExecutionOutcome.NeedsChoice -> {
+                        if (Settings.canDrawOverlays(this)) {
+                            showCommandPanel()
+                        }
+                        Toast.makeText(
+                            applicationContext,
+                            "Open Kriya bubble to confirm: $cmdText",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return
+                    }
+                }
+            }
+
+            val isScript = cmdText.contains(";")
+            if (!isScript && !LlmManager.isReady()) {
+                serviceScope.launch {
+                    val matched = skillRepository.findMatchingSkill(cmdText)
+                    if (matched != null) {
+                        startAgentTask(cmdText, useLlm = true)
+                    } else {
+                        Toast.makeText(applicationContext, "Load the AI model first", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } else {
+                startAgentTask(cmdText, useLlm = !isScript)
+            }
+        } catch (t: Throwable) {
+            CrashLogger.recordCrash(applicationContext, "ExternalCommand", t)
+            Toast.makeText(applicationContext, "Command error: ${t.localizedMessage}", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onDestroy() {
         isRunning = false
         stopAgentLoop()
+        speechHelper.stop()
+        voiceFeedback.shutdown()
+        HeadsetAudioHelper.unregisterHeadsetCallback(applicationContext, headsetCallback)
+        headsetCallback = null
+        mediaKeyDownJob?.cancel()
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        }
+        mediaSession = null
         serviceScope.cancel()
         removePanel()
         bubbleView?.let { runCatching { windowManager.removeView(it) } }
         bubbleView = null
         super.onDestroy()
+    }
+
+    private fun setupMediaSession() {
+        val session = MediaSession(this, "KriyaVoiceSession")
+        session.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                .setState(PlaybackState.STATE_PAUSED, 0L, 1f)
+                .build()
+        )
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                @Suppress("DEPRECATION")
+                val keyEvent = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                    ?: return super.onMediaButtonEvent(mediaButtonIntent)
+                val code = keyEvent.keyCode
+                if (code != KeyEvent.KEYCODE_HEADSETHOOK && code != KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                    return super.onMediaButtonEvent(mediaButtonIntent)
+                }
+
+                when (keyEvent.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (keyEvent.repeatCount == 0) {
+                            mediaKeyLongPressed = false
+                            mediaKeyDownJob?.cancel()
+                            mediaKeyDownJob = serviceScope.launch {
+                                delay(600L)
+                                mediaKeyLongPressed = true
+                                triggerVoiceFromMediaButton()
+                            }
+                        } else if (!mediaKeyLongPressed) {
+                            mediaKeyLongPressed = true
+                            mediaKeyDownJob?.cancel()
+                            triggerVoiceFromMediaButton()
+                        }
+                        return false
+                    }
+
+                    KeyEvent.ACTION_UP -> {
+                        mediaKeyDownJob?.cancel()
+                        if (mediaKeyLongPressed) {
+                            mediaKeyLongPressed = false
+                            return true // Consume long-press release; short press falls through normally
+                        }
+                        return super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                }
+                return super.onMediaButtonEvent(mediaButtonIntent)
+            }
+        })
+        session.isActive = true
+        mediaSession = session
+    }
+
+    private fun triggerVoiceFromMediaButton() {
+        if (!HeadsetAudioHelper.hasWiredHeadsetMic(this)) {
+            Toast.makeText(applicationContext, "Plug in earphones for voice", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!isPanelVisible && Settings.canDrawOverlays(this)) {
+            showCommandPanel()
+        }
+        voiceFeedback.speak("Okay")
+        speechHelper.startListening(
+            onPartial = { },
+            onFinal = { finalText ->
+                lastCommandWasVoice = true
+                handleExternalCommand(finalText)
+            },
+            onError = { err ->
+                voiceFeedback.speak(err)
+                Toast.makeText(applicationContext, err, Toast.LENGTH_SHORT).show()
+            }
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -149,6 +347,7 @@ class BubbleService : Service() {
         }
         container.addView(icon, FrameLayout.LayoutParams(sizePx, sizePx))
 
+        val (savedX, savedY) = SettingsStore.getBubblePosition(this, dp(16), dp(160))
         val params = WindowManager.LayoutParams(
             sizePx,
             sizePx,
@@ -157,8 +356,17 @@ class BubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(160)
+            x = savedX
+            y = savedY
+        }
+
+        fun scheduleIdleFade() {
+            fadeBubbleJob?.cancel()
+            fadeBubbleJob = serviceScope.launch {
+                delay(3_000L)
+                val targetAlpha = SettingsStore.getBubbleIdleOpacity(this@BubbleService)
+                container.animate().alpha(targetAlpha).setDuration(250L).start()
+            }
         }
 
         var initialX = 0
@@ -166,15 +374,40 @@ class BubbleService : Service() {
         var initialTouchX = 0f
         var initialTouchY = 0f
         var moved = false
+        var longPressed = false
 
         container.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    fadeBubbleJob?.cancel()
+                    container.animate().cancel()
+                    container.alpha = 1f
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
+                    longPressed = false
+
+                    longPressJob?.cancel()
+                    longPressJob = serviceScope.launch {
+                        delay(600L)
+                        if (!moved) {
+                            longPressed = true
+                            SettingsStore.setBubbleHiddenUntilMs(
+                                this@BubbleService,
+                                System.currentTimeMillis() + 3_600_000L
+                            )
+                            removePanel()
+                            bubbleView?.let { runCatching { windowManager.removeView(it) } }
+                            bubbleView = null
+                            Toast.makeText(
+                                applicationContext,
+                                "Kriya bubble hidden for 1 hour",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
                     true
                 }
 
@@ -183,16 +416,34 @@ class BubbleService : Service() {
                     val dy = (event.rawY - initialTouchY).toInt()
                     if (abs(dx) > 10 || abs(dy) > 10) {
                         moved = true
+                        longPressJob?.cancel()
                     }
-                    params.x = initialX + dx
-                    params.y = initialY + dy
-                    windowManager.updateViewLayout(container, params)
+                    if (!longPressed) {
+                        params.x = initialX + dx
+                        params.y = initialY + dy
+                        runCatching { windowManager.updateViewLayout(container, params) }
+                    }
                     true
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        toggleCommandPanel()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    longPressJob?.cancel()
+                    if (!longPressed) {
+                        if (moved) {
+                            // Snap to nearest horizontal screen edge and remember position
+                            val screenWidth = resources.displayMetrics.widthPixels
+                            val margin = dp(8)
+                            params.x = if (params.x + sizePx / 2 < screenWidth / 2) {
+                                margin
+                            } else {
+                                (screenWidth - sizePx - margin).coerceAtLeast(margin)
+                            }
+                            runCatching { windowManager.updateViewLayout(container, params) }
+                            SettingsStore.saveBubblePosition(this, params.x, params.y)
+                        } else if (event.action == MotionEvent.ACTION_UP) {
+                            toggleCommandPanel()
+                        }
+                        scheduleIdleFade()
                     }
                     true
                 }
@@ -204,6 +455,7 @@ class BubbleService : Service() {
         bubbleView = container
         bubbleParams = params
         windowManager.addView(container, params)
+        scheduleIdleFade()
     }
 
     private fun toggleCommandPanel() {
@@ -339,9 +591,10 @@ class BubbleService : Service() {
                     if (matchedSkill != null) {
                         inputBox.setText("")
                         removePanel()
-                        startAgentTask(taskText, useLlm = true)
+                        startAgentTask(taskText, useLlm = true, usedVoice = lastCommandWasVoice)
                     } else {
                         statusText.text = "Load the AI model first"
+                        if (lastCommandWasVoice) voiceFeedback.speak("Load the AI model first")
                         Toast.makeText(applicationContext, "Load the AI model first", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -349,22 +602,11 @@ class BubbleService : Service() {
             }
             inputBox.setText("")
             removePanel()
-            startAgentTask(taskText, useLlm = !isScript)
+            startAgentTask(taskText, useLlm = !isScript, usedVoice = lastCommandWasVoice)
         }
 
-        fun submitCommand() {
-            val cmdText = inputBox.text?.toString().orEmpty().trim()
-            if (cmdText.isEmpty()) return
-
-            val phase1 = CommandParser.parse(cmdText) { appName ->
-                appResolver.resolve(appName) != null
-            }
-            if (phase1 is ParsedCommand.Unknown) {
-                launchAgentOrWarn(cmdText)
-                return
-            }
-
-            when (val outcome = actionExecutor.handleCommand(cmdText)) {
+        fun handleOutcome(outcome: ExecutionOutcome, cmdText: String, fromVoice: Boolean) {
+            when (outcome) {
                 is ExecutionOutcome.Executed -> {
                     pendingConfirmation = null
                     confirmRow.visibility = View.GONE
@@ -373,6 +615,7 @@ class BubbleService : Service() {
                     when (val res = outcome.result) {
                         is ActionResult.Success -> {
                             statusText.text = res.message
+                            if (fromVoice) voiceFeedback.speak("Done")
                             inputBox.setText("")
                             removePanel()
                         }
@@ -389,6 +632,21 @@ class BubbleService : Service() {
                     simRow.removeAllViews()
                     statusText.text = outcome.pending.summary
                     confirmRow.visibility = View.VISIBLE
+                    if (fromVoice) {
+                        voiceFeedback.speak("${outcome.pending.summary} Say yes or no.")
+                        speechHelper.startListening(
+                            onPartial = { },
+                            onFinal = { reply ->
+                                val lower = reply.lowercase()
+                                if (lower.contains("yes") || lower.contains("okay") || lower.contains("confirm")) {
+                                    confirmBtn.performClick()
+                                } else if (lower.contains("no") || lower.contains("cancel") || lower.contains("stop")) {
+                                    cancelBtn.performClick()
+                                }
+                            },
+                            onError = { }
+                        )
+                    }
                 }
 
                 is ExecutionOutcome.NeedsSimChoice -> {
@@ -426,7 +684,54 @@ class BubbleService : Service() {
                     }
                     simRow.visibility = View.VISIBLE
                 }
+
+                is ExecutionOutcome.NeedsChoice -> {
+                    pendingConfirmation = null
+                    confirmRow.visibility = View.GONE
+                    simRow.removeAllViews()
+                    statusText.text = outcome.summary
+                    if (fromVoice) {
+                        val names = outcome.options.take(3).joinToString(", ") { it.label.substringBefore(" (") }
+                        voiceFeedback.speak("${outcome.summary} $names")
+                    }
+                    outcome.options.forEach { option ->
+                        val choiceBtn = Button(this).apply {
+                            text = option.label
+                            setTextColor(Color.WHITE)
+                            setBackgroundColor(Color.parseColor("#0284C7"))
+                            setOnClickListener {
+                                simRow.visibility = View.GONE
+                                simRow.removeAllViews()
+                                handleOutcome(option.nextOutcome(), cmdText, fromVoice)
+                            }
+                        }
+                        simRow.addView(
+                            choiceBtn,
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(4) }
+                        )
+                    }
+                    simRow.visibility = View.VISIBLE
+                }
             }
+        }
+
+        fun submitCommand(fromVoice: Boolean = false) {
+            lastCommandWasVoice = fromVoice
+            val cmdText = inputBox.text?.toString().orEmpty().trim()
+            if (cmdText.isEmpty()) return
+
+            val phase1 = CommandParser.parse(cmdText) { appName ->
+                appResolver.resolve(appName) != null
+            }
+            if (phase1 is ParsedCommand.Unknown) {
+                launchAgentOrWarn(cmdText)
+                return
+            }
+
+            handleOutcome(actionExecutor.handleCommand(cmdText), cmdText, fromVoice)
         }
 
         confirmBtn.setOnClickListener {
@@ -461,13 +766,61 @@ class BubbleService : Service() {
             }
         }
 
+        val micBtn = Button(this).apply {
+            fun refreshHeadsetUi(hasHeadset: Boolean) {
+                isEnabled = hasHeadset
+                text = if (hasHeadset) "🎤 Voice" else "Plug in earphones for voice"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(
+                    Color.parseColor(if (hasHeadset) "#6D28D9" else "#475569")
+                )
+            }
+            refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+            onHeadsetChangedUi = { hasHeadset -> refreshHeadsetUi(hasHeadset) }
+
+            setOnClickListener {
+                if (speechHelper.isListening()) {
+                    speechHelper.stop()
+                    refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+                    return@setOnClickListener
+                }
+                text = "Listening…"
+                statusText.text = "Listening (${SettingsStore.getVoiceLanguage(this@BubbleService)})…"
+                speechHelper.startListening(
+                    onPartial = { partial ->
+                        inputBox.setText(partial)
+                        inputBox.setSelection(partial.length)
+                    },
+                    onFinal = { finalText ->
+                        refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+                        inputBox.setText(finalText)
+                        inputBox.setSelection(finalText.length)
+                        voiceFeedback.speak("Okay")
+                        submitCommand(fromVoice = true)
+                    },
+                    onError = { err ->
+                        refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+                        statusText.text = err
+                        voiceFeedback.speak(err)
+                    }
+                )
+            }
+        }
+
+        panel.addView(
+            micBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        )
         panel.addView(
             runBtn,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(8)
+                topMargin = dp(6)
             }
         )
 
@@ -547,8 +900,9 @@ class BubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
-            y = dp(100)
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+            y = dp(32)
+            @Suppress("DEPRECATION")
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
         fun setPanelFocusable(focusable: Boolean) {
@@ -583,6 +937,7 @@ class BubbleService : Service() {
     }
 
     private fun removePanel() {
+        onHeadsetChangedUi = null
         pendingConfirmation = null
         commandPanelView?.let { runCatching { windowManager.removeView(it) } }
         commandPanelView = null
@@ -590,7 +945,11 @@ class BubbleService : Service() {
         isPanelVisible = false
     }
 
-    private fun startAgentTask(task: String, useLlm: Boolean = task.contains(";").not()) {
+    private fun startAgentTask(
+        task: String,
+        useLlm: Boolean = task.contains(";").not(),
+        usedVoice: Boolean = false
+    ) {
         if (activeAgentJob?.isActive == true) {
             Toast.makeText(applicationContext, "Kriya is busy", Toast.LENGTH_SHORT).show()
             return
@@ -680,105 +1039,158 @@ class BubbleService : Service() {
         activePlanner = planner
 
         activeAgentJob = serviceScope.launch {
-            var scriptToRun: String
-            var usedSavedSkill = false
+            val taskStartMs = System.currentTimeMillis()
+            var scriptToRun = task
+            try {
+                var usedSavedSkill = false
 
-            if (planner != null) {
-                val matchedSkill = skillRepository.findMatchingSkill(task)
-                if (matchedSkill != null) {
-                    usedSavedSkill = true
-                    scriptToRun = matchedSkill.resolvedScript
-                    stepText.text = "⚡ Used saved skill: $scriptToRun"
-                    delay(900L)
-                } else {
-                    val timerJob = launch {
-                        var sec = 0
-                        while (true) {
-                            stepText.text = "Planning… (${sec}s)"
-                            delay(1000L)
-                            sec++
+                if (planner != null) {
+                    val matchedSkill = skillRepository.findMatchingSkill(task)
+                    if (matchedSkill != null) {
+                        usedSavedSkill = true
+                        scriptToRun = matchedSkill.resolvedScript
+                        stepText.text = "⚡ Used saved skill: $scriptToRun"
+                        if (usedVoice) voiceFeedback.speak("Okay, $scriptToRun")
+                        delay(900L)
+                    } else {
+                        val timerJob = launch {
+                            var sec = 0
+                            while (true) {
+                                stepText.text = "Planning… (${sec}s)"
+                                delay(1000L)
+                                sec++
+                            }
                         }
-                    }
-                    val planResult = try {
-                        planner.plan(task)
-                    } finally {
-                        timerJob.cancel()
-                    }
+                        val planResult = try {
+                            planner.plan(task)
+                        } finally {
+                            timerJob.cancel()
+                        }
 
-                    if (planResult.isFailure) {
-                        val errMsg = planResult.exceptionOrNull()?.localizedMessage ?: "Planning failed"
-                        Toast.makeText(applicationContext, errMsg, Toast.LENGTH_LONG).show()
-                        removeAgentOverlay()
-                        return@launch
-                    }
+                        if (planResult.isFailure) {
+                            val errMsg = planResult.exceptionOrNull()?.localizedMessage ?: "Planning failed"
+                            historyRepository.record(
+                                taskText = task,
+                                planScript = "",
+                                outcome = "Failed: $errMsg",
+                                timeTakenMs = System.currentTimeMillis() - taskStartMs
+                            )
+                            Toast.makeText(applicationContext, errMsg, Toast.LENGTH_LONG).show()
+                            removeAgentOverlay()
+                            return@launch
+                        }
 
-                    scriptToRun = planResult.getOrThrow()
-                    stepText.text = "Plan: $scriptToRun"
-                    delay(900L)
+                        scriptToRun = planResult.getOrThrow()
+                        stepText.text = "Plan: $scriptToRun"
+                        if (usedVoice) voiceFeedback.speak("Okay, $scriptToRun")
+                        delay(900L)
+                    }
                 }
-            } else {
-                scriptToRun = task
+
+                val preferredPkg = agentExecutor.findMentionedApp(scriptToRun)?.packageName
+                    ?: agentExecutor.findMentionedApp(task)?.packageName
+
+                val brain = ScriptedBrain.fromScript(scriptToRun)
+                val loop = AgentLoop(brain = brain, executor = agentExecutor)
+                activeAgentLoop = loop
+
+                val result = loop.run(
+                    task = task,
+                    onStatusUpdate = { status -> stepText.text = status },
+                    onConfirmSensitiveTap = { label ->
+                        val decision = CompletableDeferred<Boolean>()
+                        stepText.text = "Confirm sensitive tap on \"$label\"?"
+                        confirmRow.visibility = View.VISIBLE
+                        confirmBtn.setOnClickListener {
+                            confirmRow.visibility = View.GONE
+                            if (!decision.isCompleted) decision.complete(true)
+                        }
+                        cancelBtn.setOnClickListener {
+                            confirmRow.visibility = View.GONE
+                            if (!decision.isCompleted) decision.complete(false)
+                        }
+                        if (usedVoice) {
+                            voiceFeedback.speak("Confirm tapping $label? Say yes or no.")
+                            speechHelper.startListening(
+                                onPartial = { },
+                                onFinal = { reply ->
+                                    val lower = reply.lowercase()
+                                    if (lower.contains("yes") || lower.contains("okay") || lower.contains("confirm")) {
+                                        confirmRow.visibility = View.GONE
+                                        if (!decision.isCompleted) decision.complete(true)
+                                    } else if (lower.contains("no") || lower.contains("cancel") || lower.contains("stop")) {
+                                        confirmRow.visibility = View.GONE
+                                        if (!decision.isCompleted) decision.complete(false)
+                                    }
+                                },
+                                onError = { }
+                            )
+                        }
+                        decision.await()
+                    },
+                    onBeforeScreenRead = {
+                        if (isPanelVisible) {
+                            removePanel()
+                        }
+                        agentOverlayView?.visibility = View.GONE
+                        delay(600L)
+                    },
+                    onAfterScreenRead = {
+                        agentOverlayView?.visibility = View.VISIBLE
+                    },
+                    initialPreferredPackage = preferredPkg,
+                    onRecoveryAction = if (planner != null) {
+                        { failedStep, screen, history ->
+                            planner.recoverStep(task, failedStep, screen, history)
+                        }
+                    } else {
+                        null
+                    }
+                )
+
+                val elapsedMs = System.currentTimeMillis() - taskStartMs
+                val finalMsg = when (result) {
+                    is AgentLoopResult.Completed -> {
+                        if (useLlm && !usedSavedSkill) {
+                            skillRepository.saveFromSuccessfulTask(task, scriptToRun)
+                        }
+                        if (usedVoice) voiceFeedback.speak("Done")
+                        "Agent done (${result.steps} steps): ${result.message}"
+                    }
+                    is AgentLoopResult.Failed -> {
+                        if (usedVoice) voiceFeedback.speak(result.reason)
+                        "Agent failed: ${result.reason}"
+                    }
+                    is AgentLoopResult.Stopped -> "Agent stopped (${result.steps} steps)"
+                }
+                historyRepository.record(
+                    taskText = task,
+                    planScript = scriptToRun,
+                    outcome = finalMsg,
+                    timeTakenMs = elapsedMs
+                )
+                val toastLength = if (result is AgentLoopResult.Failed) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                Toast.makeText(applicationContext, finalMsg, toastLength).show()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                CrashLogger.recordCrash(applicationContext, "AgentTask", t)
+                historyRepository.record(
+                    taskText = task,
+                    planScript = scriptToRun,
+                    outcome = "Crashed: ${t.localizedMessage}",
+                    timeTakenMs = System.currentTimeMillis() - taskStartMs
+                )
+                Toast.makeText(
+                    applicationContext,
+                    "Kriya stopped task due to error: ${t.localizedMessage}",
+                    Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                activePlanner = null
+                activeAgentLoop = null
+                removeAgentOverlay()
             }
-
-            val preferredPkg = agentExecutor.findMentionedApp(scriptToRun)?.packageName
-                ?: agentExecutor.findMentionedApp(task)?.packageName
-
-            val brain = ScriptedBrain.fromScript(scriptToRun)
-            val loop = AgentLoop(brain = brain, executor = agentExecutor)
-            activeAgentLoop = loop
-
-            val result = loop.run(
-                task = task,
-                onStatusUpdate = { status -> stepText.text = status },
-                onConfirmSensitiveTap = { label ->
-                    val decision = CompletableDeferred<Boolean>()
-                    stepText.text = "Confirm sensitive tap on \"$label\"?"
-                    confirmRow.visibility = View.VISIBLE
-                    confirmBtn.setOnClickListener {
-                        confirmRow.visibility = View.GONE
-                        decision.complete(true)
-                    }
-                    cancelBtn.setOnClickListener {
-                        confirmRow.visibility = View.GONE
-                        decision.complete(false)
-                    }
-                    decision.await()
-                },
-                onBeforeScreenRead = {
-                    if (isPanelVisible) {
-                        removePanel()
-                    }
-                    agentOverlayView?.visibility = View.GONE
-                    delay(600L)
-                },
-                onAfterScreenRead = {
-                    agentOverlayView?.visibility = View.VISIBLE
-                },
-                initialPreferredPackage = preferredPkg,
-                onRecoveryAction = if (planner != null) {
-                    { failedStep, screen, history ->
-                        planner.recoverStep(task, failedStep, screen, history)
-                    }
-                } else {
-                    null
-                }
-            )
-
-            val finalMsg = when (result) {
-                is AgentLoopResult.Completed -> {
-                    if (useLlm && !usedSavedSkill) {
-                        skillRepository.saveFromSuccessfulTask(task, scriptToRun)
-                    }
-                    "Agent done (${result.steps} steps): ${result.message}"
-                }
-                is AgentLoopResult.Failed -> "Agent failed: ${result.reason}"
-                is AgentLoopResult.Stopped -> "Agent stopped (${result.steps} steps)"
-            }
-            val toastLength = if (result is AgentLoopResult.Failed) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
-            Toast.makeText(applicationContext, finalMsg, toastLength).show()
-            activePlanner = null
-            activeAgentLoop = null
-            removeAgentOverlay()
         }
     }
 
@@ -934,11 +1346,36 @@ class BubbleService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
+        val openBoxIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, BubbleService::class.java).apply { action = ACTION_OPEN_COMMAND_BOX },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
+            .setLabel("Ask Kriya...")
+            .build()
+
+        val askIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, BubbleService::class.java).apply { action = ACTION_ASK_KRIYA },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+
+        val askAction = NotificationCompat.Action.Builder(
+            0,
+            "Ask Kriya",
+            askIntent
+        ).addRemoteInput(remoteInput).build()
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_kriya_bubble)
             .setContentTitle(getString(R.string.bubble_notification_title))
             .setContentText(getString(R.string.bubble_notification_text))
-            .setContentIntent(openAppIntent)
+            .setContentIntent(openBoxIntent)
+            .addAction(askAction)
             .addAction(0, "Stop Bubble", stopIntent)
             .setOngoing(true)
             .build()
@@ -955,7 +1392,12 @@ class BubbleService : Service() {
     companion object {
         private const val CHANNEL_ID = "kriya_bubble_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val KEY_TEXT_REPLY = "key_kriya_text_reply"
         const val ACTION_STOP = "com.pavan.kriya.ACTION_STOP_BUBBLE"
+        const val ACTION_OPEN_COMMAND_BOX = "com.pavan.kriya.ACTION_OPEN_COMMAND_BOX"
+        const val ACTION_ASK_KRIYA = "com.pavan.kriya.ACTION_ASK_KRIYA"
+        const val ACTION_RUN_TASK = "com.pavan.kriya.ACTION_RUN_TASK"
+        const val EXTRA_TASK_TEXT = "extra_task_text"
 
         @Volatile
         var isRunning: Boolean = false

@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.telephony.SubscriptionManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -21,7 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,9 +36,12 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,6 +50,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,18 +68,22 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.pavan.kriya.actions.ActionExecutor
 import com.pavan.kriya.actions.ActionResult
+import com.pavan.kriya.actions.ChoiceOption
 import com.pavan.kriya.actions.ExecutionOutcome
 import com.pavan.kriya.actions.PendingConfirmation
 import com.pavan.kriya.actions.SimChoice
 import com.pavan.kriya.agent.LlmManager
 import com.pavan.kriya.agent.ModelStatus
+import com.pavan.kriya.data.CrashLogger
 import com.pavan.kriya.data.PermissionHelper
+import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.data.SkillRepository
+import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.service.BubbleService
 import com.pavan.kriya.ui.theme.KriyaTheme
 import kotlinx.coroutines.launch
-import android.telephony.SubscriptionManager
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,6 +102,7 @@ fun KriyaSetupScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    var selectedTab by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf(PermissionHelper.getStatus(context)) }
     var bubbleRunning by remember { mutableStateOf(BubbleService.isRunning) }
 
@@ -95,9 +110,16 @@ fun KriyaSetupScreen() {
     var commandFeedback by remember { mutableStateOf<String?>(null) }
     var pendingConfirmation by remember { mutableStateOf<PendingConfirmation?>(null) }
     var pendingSimChoice by remember { mutableStateOf<Pair<String, List<SimChoice>>?>(null) }
+    var pendingChoice by remember { mutableStateOf<Pair<String, List<ChoiceOption>>?>(null) }
 
     var activeSims by remember { mutableStateOf(SimHelper.getActiveSims(context)) }
     var savedDefaultSimId by remember { mutableStateOf(SimHelper.getSavedDefaultSimId(context)) }
+    var savedDefaultCallSimId by remember { mutableStateOf(SimHelper.getSavedDefaultCallSimId(context)) }
+
+    var startOnBoot by remember { mutableStateOf(SettingsStore.isStartOnBoot(context)) }
+    var bubbleOpacity by remember { mutableFloatStateOf(SettingsStore.getBubbleIdleOpacity(context)) }
+    var speakResponses by remember { mutableStateOf(SettingsStore.isSpeakResponses(context)) }
+    var voiceLanguage by remember { mutableStateOf(SettingsStore.getVoiceLanguage(context)) }
 
     val modelStatus by LlmManager.status.collectAsState()
     var savedModelPath by remember { mutableStateOf(LlmManager.getSavedModelPath(context)) }
@@ -106,9 +128,16 @@ fun KriyaSetupScreen() {
     }
     var modelTestResult by remember { mutableStateOf<String?>(null) }
     var isTestingModel by remember { mutableStateOf(false) }
+
     var showSkillsDialog by remember { mutableStateOf(false) }
+    var showCrashLogsDialog by remember { mutableStateOf(false) }
+    var crashLogs by remember { mutableStateOf(CrashLogger.getRecentCrashes(context)) }
+
     val skillRepo = remember { SkillRepository(context.applicationContext) }
     val savedSkills by skillRepo.observeAll().collectAsState(initial = emptyList())
+    val historyRepo = remember { TaskHistoryRepository(context.applicationContext) }
+    val historyItems by historyRepo.observeRecent().collectAsState(initial = emptyList())
+
     val coroutineScope = rememberCoroutineScope()
 
     val modelPickerLauncher = rememberLauncherForActivityResult(
@@ -141,10 +170,54 @@ fun KriyaSetupScreen() {
                 bubbleRunning = BubbleService.isRunning
                 activeSims = SimHelper.getActiveSims(context)
                 savedDefaultSimId = SimHelper.getSavedDefaultSimId(context)
+                savedDefaultCallSimId = SimHelper.getSavedDefaultCallSimId(context)
+                crashLogs = CrashLogger.getRecentCrashes(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    pendingChoice?.let { (summary, options) ->
+        AlertDialog(
+            onDismissRequest = { pendingChoice = null },
+            title = { Text("Select Option") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(summary)
+                    options.forEach { option ->
+                        Button(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                pendingChoice = null
+                                when (val next = option.nextOutcome()) {
+                                    is ExecutionOutcome.Executed -> {
+                                        commandFeedback = when (val res = next.result) {
+                                            is ActionResult.Success -> res.message
+                                            is ActionResult.Failure -> res.reason
+                                        }
+                                    }
+                                    is ExecutionOutcome.NeedsConfirmation -> pendingConfirmation = next.pending
+                                    is ExecutionOutcome.NeedsSimChoice -> pendingSimChoice = next.summary to next.options
+                                    is ExecutionOutcome.NeedsChoice -> pendingChoice = next.summary to next.options
+                                }
+                            }
+                        ) {
+                            Text(option.label)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingChoice = null
+                    commandFeedback = "Action cancelled."
+                }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     pendingSimChoice?.let { (summary, options) ->
@@ -264,97 +337,230 @@ fun KriyaSetupScreen() {
         )
     }
 
+    if (showCrashLogsDialog) {
+        AlertDialog(
+            onDismissRequest = { showCrashLogsDialog = false },
+            title = { Text("Crash Logs (Last 5)") },
+            text = {
+                if (crashLogs.isEmpty()) {
+                    Text("No crashes recorded.")
+                } else {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        crashLogs.forEach { logEntry ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = logEntry.trim(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showCrashLogsDialog = false }) {
+                    Text("Close")
+                }
+            },
+            dismissButton = {
+                if (crashLogs.isNotEmpty()) {
+                    TextButton(onClick = {
+                        CrashLogger.clearCrashes(context)
+                        crashLogs = emptyList()
+                    }) {
+                        Text("Clear")
+                    }
+                }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Kriya — Offline Phone Agent") }
             )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Build, contentDescription = "Setup") },
+                    label = { Text("Setup") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.List, contentDescription = "History") },
+                    label = { Text("History") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") }
+                )
+            }
         }
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "Phase 1 Setup & Permissions",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
+        when (selectedTab) {
+            0 -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Permissions & Setup",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
 
-            PermissionRow(
-                title = "Contacts",
-                subtitle = "Resolve names and aliases (e.g. amma -> Mom)",
-                granted = status.contactsGranted,
-                onGrantClick = {
-                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
-                }
-            )
+                PermissionRow(
+                    title = "Contacts",
+                    subtitle = "Resolve names and aliases (e.g. amma -> Mom)",
+                    granted = status.contactsGranted,
+                    onGrantClick = {
+                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+                    }
+                )
 
-            PermissionRow(
-                title = "Phone Calls",
-                subtitle = "Place calls offline",
-                granted = status.phoneGranted,
-                onGrantClick = {
-                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
-                }
-            )
+                PermissionRow(
+                    title = "Phone Calls",
+                    subtitle = "Place calls offline",
+                    granted = status.phoneGranted,
+                    onGrantClick = {
+                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
+                    }
+                )
 
-            PermissionRow(
-                title = "SMS",
-                subtitle = "Send SMS messages offline",
-                granted = status.smsGranted,
-                onGrantClick = {
-                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
-                }
-            )
+                PermissionRow(
+                    title = "SMS",
+                    subtitle = "Send SMS messages offline",
+                    granted = status.smsGranted,
+                    onGrantClick = {
+                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
+                    }
+                )
 
-            PermissionRow(
-                title = "Phone State (Dual SIM)",
-                subtitle = "Detect SIM 1 / SIM 2 carrier names and numbers",
-                granted = status.phoneStateGranted,
-                onGrantClick = {
-                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE))
-                }
-            )
+                PermissionRow(
+                    title = "Phone State (Dual SIM)",
+                    subtitle = "Detect SIM 1 / SIM 2 carrier names and numbers",
+                    granted = status.phoneStateGranted,
+                    onGrantClick = {
+                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE))
+                    }
+                )
 
-            PermissionRow(
-                title = "Notifications",
-                subtitle = "Required for foreground bubble service on Android 13+",
-                granted = status.notificationsGranted,
-                onGrantClick = {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                PermissionRow(
+                    title = "Microphone (Voice)",
+                    subtitle = "Offline voice commands via wired earphones",
+                    granted = status.recordAudioGranted,
+                    onGrantClick = {
+                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                    }
+                )
+
+                PermissionRow(
+                    title = "Call Log & Call Control",
+                    subtitle = "Smart redial and answer/end call commands",
+                    granted = status.callLogGranted && status.answerCallsGranted,
+                    onGrantClick = {
+                        runtimePermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_CALL_LOG,
+                                Manifest.permission.ANSWER_PHONE_CALLS
+                            )
+                        )
+                    }
+                )
+
+                PermissionRow(
+                    title = "Notifications",
+                    subtitle = "Required for foreground bubble service on Android 13+",
+                    granted = status.notificationsGranted,
+                    onGrantClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                        }
+                    }
+                )
+
+                PermissionRow(
+                    title = "Display Over Other Apps",
+                    subtitle = "Shows the draggable floating bubble",
+                    granted = status.overlayGranted,
+                    onGrantClick = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    }
+                )
+
+                PermissionRow(
+                    title = "Accessibility Service",
+                    subtitle = "Reads UI tree & taps WhatsApp Send button",
+                    granted = status.accessibilityGranted,
+                    onGrantClick = {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                )
+
+                PermissionRow(
+                    title = "Battery Optimization",
+                    subtitle = if (status.batteryUnrestricted) {
+                        "Unrestricted (recommended for background bubble)"
+                    } else {
+                        "Optimized — tap to set Unrestricted"
+                    },
+                    granted = status.batteryUnrestricted,
+                    grantedLabel = "Unrestricted",
+                    actionLabel = "Settings",
+                    onGrantClick = {
+                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        enabled = status.overlayGranted,
+                        onClick = {
+                            SettingsStore.setBubbleHiddenUntilMs(context, 0L)
+                            val intent = Intent(context, BubbleService::class.java)
+                            ContextCompat.startForegroundService(context, intent)
+                            bubbleRunning = true
+                        }
+                    ) {
+                        Text(if (bubbleRunning) "Bubble Active" else "Start Bubble")
+                    }
+
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            context.stopService(Intent(context, BubbleService::class.java))
+                            bubbleRunning = false
+                        }
+                    ) {
+                        Text("Stop Bubble")
                     }
                 }
-            )
 
-            PermissionRow(
-                title = "Display Over Other Apps",
-                subtitle = "Shows the draggable floating bubble",
-                granted = status.overlayGranted,
-                onGrantClick = {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:${context.packageName}")
-                    )
-                    context.startActivity(intent)
-                }
-            )
-
-            PermissionRow(
-                title = "Accessibility Service",
-                subtitle = "Reads UI tree & taps WhatsApp Send button",
-                granted = status.accessibilityGranted,
-                onGrantClick = {
-                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }
-            )
-
-            if (activeSims.isNotEmpty()) {
+                // On-Device AI Model (Gemma-4-E2B-it)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -364,315 +570,546 @@ fun KriyaSetupScreen() {
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Default SMS SIM",
+                            text = "On-Device AI Model (Gemma-4-E2B-it)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
-                        val askId = SubscriptionManager.INVALID_SUBSCRIPTION_ID
+
+                        val statusLabel = when (val st = modelStatus) {
+                            is ModelStatus.NotLoaded -> if (savedModelPath != null) {
+                                "Not loaded (file saved)"
+                            } else {
+                                "Not loaded"
+                            }
+                            is ModelStatus.Copying -> "Copying model… ${st.percent}%"
+                            is ModelStatus.Loading -> "Loading model into memory…"
+                            is ModelStatus.Ready -> "Ready (${st.backendName})"
+                            is ModelStatus.Error -> "Error: ${st.reason}"
+                        }
+
+                        Text(
+                            text = "Status: $statusLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when (modelStatus) {
+                                is ModelStatus.Ready -> Color(0xFF16A34A)
+                                is ModelStatus.Error -> Color(0xFFDC2626)
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+
+                        when (val st = modelStatus) {
+                            is ModelStatus.Copying -> {
+                                LinearProgressIndicator(
+                                    progress = { st.percent / 100f },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            is ModelStatus.Loading -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                            else -> Unit
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val isAuto = savedDefaultSimId == askId
-                            if (isAuto) {
-                                Button(
+                            Button(
+                                modifier = Modifier.weight(1f),
+                                enabled = modelStatus !is ModelStatus.Copying && modelStatus !is ModelStatus.Loading,
+                                onClick = { modelPickerLauncher.launch(arrayOf("*/*")) }
+                            ) {
+                                Text("Load model")
+                            }
+
+                            if (savedModelPath != null && modelStatus !is ModelStatus.Ready) {
+                                OutlinedButton(
                                     modifier = Modifier.weight(1f),
-                                    onClick = { }
+                                    enabled = modelStatus !is ModelStatus.Copying && modelStatus !is ModelStatus.Loading,
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            LlmManager.loadModel(context)
+                                        }
+                                    }
                                 ) {
-                                    Text("Auto / Ask")
+                                    Text("Warm up")
                                 }
-                            } else {
+                            } else if (modelStatus is ModelStatus.Ready) {
                                 OutlinedButton(
                                     modifier = Modifier.weight(1f),
                                     onClick = {
-                                        SimHelper.setSavedDefaultSimId(context, askId)
-                                        savedDefaultSimId = askId
+                                        coroutineScope.launch {
+                                            LlmManager.release()
+                                        }
                                     }
                                 ) {
-                                    Text("Auto / Ask")
+                                    Text("Unload")
                                 }
                             }
-                            activeSims.forEach { sim ->
-                                val selected = savedDefaultSimId == sim.subscriptionId
-                                if (selected) {
+                        }
+
+                        if (savedModelPath != null || modelStatus is ModelStatus.Ready) {
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !isTestingModel &&
+                                    modelStatus !is ModelStatus.Copying &&
+                                    modelStatus !is ModelStatus.Loading,
+                                onClick = {
+                                    isTestingModel = true
+                                    modelTestResult = "Running \"Reply with OK\"..."
+                                    coroutineScope.launch {
+                                        val res = LlmManager.testModel(context)
+                                        modelTestResult = res.fold(
+                                            onSuccess = { it },
+                                            onFailure = { "Test failed: ${it.localizedMessage}" }
+                                        )
+                                        isTestingModel = false
+                                    }
+                                }
+                            ) {
+                                Text(if (isTestingModel) "Testing model…" else "Test model")
+                            }
+                        }
+
+                        modelTestResult?.let { resultText ->
+                            Text(
+                                text = resultText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { showSkillsDialog = true }
+                        ) {
+                            Text("Saved Skills (${savedSkills.size})")
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Quick Command Test",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                OutlinedTextField(
+                    value = commandInput,
+                    onValueChange = { commandInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("e.g. set alarm 6am, call amma, WhatsApp Ravi hi") },
+                    singleLine = true
+                )
+
+                Button(
+                    onClick = {
+                        val parsed = com.pavan.kriya.parser.CommandParser.parse(commandInput)
+                        if (parsed is com.pavan.kriya.parser.ParsedCommand.Unknown) {
+                            commandFeedback = if (commandInput.contains(";")) {
+                                "Use the floating bubble to run multi-step agent scripts."
+                            } else if (!LlmManager.isReady()) {
+                                "Load the AI model first"
+                            } else {
+                                "Use the floating bubble to run AI screen tasks."
+                            }
+                            return@Button
+                        }
+                        if (parsed is com.pavan.kriya.parser.ParsedCommand.SendSms && !status.smsGranted) {
+                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
+                        }
+                        when (val outcome = actionExecutor.handleCommand(commandInput)) {
+                            is ExecutionOutcome.Executed -> {
+                                commandFeedback = when (val res = outcome.result) {
+                                    is ActionResult.Success -> res.message
+                                    is ActionResult.Failure -> res.reason
+                                }
+                            }
+                            is ExecutionOutcome.NeedsConfirmation -> {
+                                pendingConfirmation = outcome.pending
+                            }
+                            is ExecutionOutcome.NeedsSimChoice -> {
+                                pendingSimChoice = outcome.summary to outcome.options
+                            }
+                            is ExecutionOutcome.NeedsChoice -> {
+                                pendingChoice = outcome.summary to outcome.options
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Run Command")
+                }
+
+                commandFeedback?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            1 -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Task History (Last ${historyItems.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                if (historyItems.isEmpty()) {
+                    Text(
+                        text = "No tasks run yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    historyItems.forEach { item ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = item.taskText,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (item.planScript.isNotBlank()) {
+                                    Text(
+                                        text = "Plan: ${item.planScript}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "${item.outcome} • ${item.timeTakenMs}ms",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     Button(
                                         modifier = Modifier.weight(1f),
-                                        onClick = { }
+                                        onClick = {
+                                            val runIntent = Intent(context, BubbleService::class.java).apply {
+                                                action = BubbleService.ACTION_RUN_TASK
+                                                putExtra(BubbleService.EXTRA_TASK_TEXT, item.taskText)
+                                            }
+                                            ContextCompat.startForegroundService(context, runIntent)
+                                            Toast.makeText(context, "Running \"${item.taskText}\"", Toast.LENGTH_SHORT).show()
+                                        }
                                     ) {
-                                        Text("SIM ${sim.slotNumber}")
+                                        Text("Run again")
+                                    }
+                                    if (item.planScript.isNotBlank() && item.planScript != "Phase 1") {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                coroutineScope.launch {
+                                                    skillRepo.saveFromSuccessfulTask(item.taskText, item.planScript)
+                                                    Toast.makeText(context, "Saved as skill", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        ) {
+                                            Text("Save as skill")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            else -> Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Start on boot", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Auto-start floating bubble after device reboot or app update",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = startOnBoot,
+                                onCheckedChange = { checked ->
+                                    startOnBoot = checked
+                                    SettingsStore.setStartOnBoot(context, checked)
+                                }
+                            )
+                        }
+
+                        Column {
+                            Text(
+                                text = "Bubble idle opacity: ${(bubbleOpacity * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Slider(
+                                value = bubbleOpacity,
+                                onValueChange = { value ->
+                                    bubbleOpacity = value
+                                    SettingsStore.setBubbleIdleOpacity(context, value)
+                                },
+                                valueRange = 0.2f..1.0f
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Speak responses", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Offline TTS confirmations (en-IN)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = speakResponses,
+                                onCheckedChange = { checked ->
+                                    speakResponses = checked
+                                    SettingsStore.setSpeakResponses(context, checked)
+                                }
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Voice recognition language", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf("en-IN" to "English (IN)", "te-IN" to "Telugu (IN)").forEach { (code, label) ->
+                                    if (voiceLanguage == code) {
+                                        Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                            Text(label)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                voiceLanguage = code
+                                                SettingsStore.setVoiceLanguage(context, code)
+                                            }
+                                        ) {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Speculative decoding", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "CPU default (disabled on CPU)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = speculativeDecoding && LlmManager.currentBackendName() != "CPU",
+                                enabled = LlmManager.currentBackendName() != "CPU",
+                                onCheckedChange = { checked ->
+                                    speculativeDecoding = checked
+                                    LlmManager.setSpeculativeDecodingEnabled(context, checked)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (activeSims.isNotEmpty()) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Default SMS SIM",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            val askId = SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val isAuto = savedDefaultSimId == askId
+                                if (isAuto) {
+                                    Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                        Text("Auto / Ask")
                                     }
                                 } else {
                                     OutlinedButton(
                                         modifier = Modifier.weight(1f),
                                         onClick = {
-                                            SimHelper.setSavedDefaultSimId(context, sim.subscriptionId)
-                                            savedDefaultSimId = sim.subscriptionId
+                                            SimHelper.setSavedDefaultSimId(context, askId)
+                                            savedDefaultSimId = askId
                                         }
                                     ) {
-                                        Text("SIM ${sim.slotNumber}")
+                                        Text("Auto / Ask")
+                                    }
+                                }
+                                activeSims.forEach { sim ->
+                                    val selected = savedDefaultSimId == sim.subscriptionId
+                                    if (selected) {
+                                        Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                            Text("SIM ${sim.slotNumber}")
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                SimHelper.setSavedDefaultSimId(context, sim.subscriptionId)
+                                                savedDefaultSimId = sim.subscriptionId
+                                            }
+                                        ) {
+                                            Text("SIM ${sim.slotNumber}")
+                                        }
                                     }
                                 }
                             }
-                        }
-                        activeSims.forEach { sim ->
+                            activeSims.forEach { sim ->
+                                Text(
+                                    text = sim.label(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = sim.label(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = "Default Call SIM",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
                             )
-                        }
-                    }
-                    OutlinedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { showSkillsDialog = true }
-                    ) {
-                        Text("Saved Skills (${savedSkills.size})")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // Phase 3: On-Device AI Model (Gemma-4-E2B-it)
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "On-Device AI Model (Gemma-4-E2B-it)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
-                    val statusLabel = when (val st = modelStatus) {
-                        is ModelStatus.NotLoaded -> if (savedModelPath != null) {
-                            "Not loaded (file saved)"
-                        } else {
-                            "Not loaded"
-                        }
-                        is ModelStatus.Copying -> "Copying model… ${st.percent}%"
-                        is ModelStatus.Loading -> "Loading model into memory…"
-                        is ModelStatus.Ready -> "Ready (${st.backendName})"
-                        is ModelStatus.Error -> "Error: ${st.reason}"
-                    }
-
-                    Text(
-                        text = "Status: $statusLabel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = when (modelStatus) {
-                            is ModelStatus.Ready -> Color(0xFF16A34A)
-                            is ModelStatus.Error -> Color(0xFFDC2626)
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-
-                    when (val st = modelStatus) {
-                        is ModelStatus.Copying -> {
-                            LinearProgressIndicator(
-                                progress = { st.percent / 100f },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        is ModelStatus.Loading -> {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                        else -> Unit
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            modifier = Modifier.weight(1f),
-                            enabled = modelStatus !is ModelStatus.Copying && modelStatus !is ModelStatus.Loading,
-                            onClick = { modelPickerLauncher.launch(arrayOf("*/*")) }
-                        ) {
-                            Text("Load model")
-                        }
-
-                        if (savedModelPath != null && modelStatus !is ModelStatus.Ready) {
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                enabled = modelStatus !is ModelStatus.Copying && modelStatus !is ModelStatus.Loading,
-                                onClick = {
-                                    coroutineScope.launch {
-                                        LlmManager.loadModel(context)
-                                    }
-                                }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Warm up")
-                            }
-                        } else if (modelStatus is ModelStatus.Ready) {
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    coroutineScope.launch {
-                                        LlmManager.release()
+                                val isCallAuto = savedDefaultCallSimId == askId
+                                if (isCallAuto) {
+                                    Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                        Text("Auto / Ask")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            SimHelper.setSavedDefaultCallSimId(context, askId)
+                                            savedDefaultCallSimId = askId
+                                        }
+                                    ) {
+                                        Text("Auto / Ask")
                                     }
                                 }
-                            ) {
-                                Text("Unload")
-                            }
-                        }
-                    }
-
-                    if (savedModelPath != null || modelStatus is ModelStatus.Ready) {
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !isTestingModel &&
-                                modelStatus !is ModelStatus.Copying &&
-                                modelStatus !is ModelStatus.Loading,
-                            onClick = {
-                                isTestingModel = true
-                                modelTestResult = "Running \"Reply with OK\"..."
-                                coroutineScope.launch {
-                                    val res = LlmManager.testModel(context)
-                                    modelTestResult = res.fold(
-                                        onSuccess = { it },
-                                        onFailure = { "Test failed: ${it.localizedMessage}" }
-                                    )
-                                    isTestingModel = false
+                                activeSims.forEach { sim ->
+                                    val selected = savedDefaultCallSimId == sim.subscriptionId
+                                    if (selected) {
+                                        Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                            Text("SIM ${sim.slotNumber}")
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                SimHelper.setSavedDefaultCallSimId(context, sim.subscriptionId)
+                                                savedDefaultCallSimId = sim.subscriptionId
+                                            }
+                                        ) {
+                                            Text("SIM ${sim.slotNumber}")
+                                        }
+                                    }
                                 }
                             }
-                        ) {
-                            Text(if (isTestingModel) "Testing model…" else "Test model")
                         }
                     }
-
-                    modelTestResult?.let { resultText ->
-                        Text(
-                            text = resultText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Speculative decoding",
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            Text(
-                                text = "CPU default (disabled on CPU) • temp 0.1 • topK 10 • 4000 tok • thinking OFF",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = speculativeDecoding && LlmManager.currentBackendName() != "CPU",
-                            enabled = LlmManager.currentBackendName() != "CPU",
-                            onCheckedChange = { checked ->
-                                speculativeDecoding = checked
-                                LlmManager.setSpeculativeDecodingEnabled(context, checked)
-                            }
-                        )
-                    }
-                    OutlinedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { showSkillsDialog = true }
-                    ) {
-                        Text("Saved Skills (${savedSkills.size})")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Button(
-                    modifier = Modifier.weight(1f),
-                    enabled = status.overlayGranted,
-                    onClick = {
-                        val intent = Intent(context, BubbleService::class.java)
-                        ContextCompat.startForegroundService(context, intent)
-                        bubbleRunning = true
-                    }
-                ) {
-                    Text(if (bubbleRunning) "Bubble Active" else "Start Bubble")
                 }
 
                 OutlinedButton(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        context.stopService(Intent(context, BubbleService::class.java))
-                        bubbleRunning = false
+                        coroutineScope.launch {
+                            skillRepo.clearAll()
+                            Toast.makeText(context, "Cleared saved skills", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 ) {
-                    Text("Stop Bubble")
+                    Text("Clear saved skills (${savedSkills.size})")
                 }
-            }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = "Quick Command Test",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-
-            OutlinedTextField(
-                value = commandInput,
-                onValueChange = { commandInput = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("e.g. set alarm 6am, call amma, WhatsApp Ravi hi") },
-                singleLine = true
-            )
-
-            Button(
-                onClick = {
-                    val parsed = com.pavan.kriya.parser.CommandParser.parse(commandInput)
-                    if (parsed is com.pavan.kriya.parser.ParsedCommand.Unknown) {
-                        commandFeedback = if (commandInput.contains(";")) {
-                            "Use the floating bubble to run multi-step agent scripts."
-                        } else if (!LlmManager.isReady()) {
-                            "Load the AI model first"
-                        } else {
-                            "Use the floating bubble to run AI screen tasks."
-                        }
-                        return@Button
-                    }
-                    if (parsed is com.pavan.kriya.parser.ParsedCommand.SendSms && !status.smsGranted) {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
-                    }
-                    when (val outcome = actionExecutor.handleCommand(commandInput)) {
-                        is ExecutionOutcome.Executed -> {
-                            commandFeedback = when (val res = outcome.result) {
-                                is ActionResult.Success -> res.message
-                                is ActionResult.Failure -> res.reason
-                            }
-                        }
-                        is ExecutionOutcome.NeedsConfirmation -> {
-                            pendingConfirmation = outcome.pending
-                        }
-                        is ExecutionOutcome.NeedsSimChoice -> {
-                            pendingSimChoice = outcome.summary to outcome.options
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        coroutineScope.launch {
+                            historyRepo.clearAll()
+                            Toast.makeText(context, "Cleared task history", Toast.LENGTH_SHORT).show()
                         }
                     }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Run Command")
-            }
+                ) {
+                    Text("Clear task history (${historyItems.size})")
+                }
 
-            commandFeedback?.let { msg ->
-                Text(
-                    text = msg,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        crashLogs = CrashLogger.getRecentCrashes(context)
+                        showCrashLogsDialog = true
+                    }
+                ) {
+                    Text("View crash logs (${crashLogs.size})")
+                }
             }
         }
     }
@@ -683,6 +1120,8 @@ private fun PermissionRow(
     title: String,
     subtitle: String,
     granted: Boolean,
+    grantedLabel: String = "Granted",
+    actionLabel: String = "Grant",
     onGrantClick: () -> Unit
 ) {
     Card(
@@ -697,7 +1136,7 @@ private fun PermissionRow(
         ) {
             Icon(
                 imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Warning,
-                contentDescription = if (granted) "Granted" else "Not granted",
+                contentDescription = if (granted) grantedLabel else "Not granted",
                 tint = if (granted) Color(0xFF16A34A) else Color(0xFFD97706),
                 modifier = Modifier.padding(end = 12.dp)
             )
@@ -717,11 +1156,11 @@ private fun PermissionRow(
 
             if (!granted) {
                 Button(onClick = onGrantClick) {
-                    Text("Grant")
+                    Text(actionLabel)
                 }
             } else {
                 Text(
-                    text = "Granted",
+                    text = grantedLabel,
                     style = MaterialTheme.typography.labelLarge,
                     color = Color(0xFF16A34A),
                     fontWeight = FontWeight.SemiBold

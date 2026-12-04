@@ -26,6 +26,10 @@ class SkillRepository(private val context: Context) {
         dao.deleteById(id)
     }
 
+    suspend fun clearAll() {
+        dao.clearAll()
+    }
+
     suspend fun saveCustomSkill(namePattern: String, stepsScript: String) {
         val app = appResolver.findMentionedAppInTask(namePattern)
             ?: appResolver.findMentionedAppInTask(stepsScript)

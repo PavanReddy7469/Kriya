@@ -36,6 +36,7 @@ object SimHelper {
     private const val TAG = "Kriya"
     private const val PREFS_NAME = "kriya_sim_prefs"
     private const val KEY_DEFAULT_SMS_SUB_ID = "default_sms_sub_id"
+    private const val KEY_DEFAULT_CALL_SUB_ID = "default_call_sub_id"
 
     @SuppressLint("MissingPermission")
     fun getActiveSims(context: Context): List<SimInfo> {
@@ -89,6 +90,30 @@ object SimHelper {
             .edit()
             .putInt(KEY_DEFAULT_SMS_SUB_ID, subscriptionId)
             .apply()
+    }
+
+    fun getSavedDefaultCallSimId(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_DEFAULT_CALL_SUB_ID, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+    }
+
+    fun setSavedDefaultCallSimId(context: Context, subscriptionId: Int) {
+        Log.i(TAG, "Saving default Call subscriptionId=$subscriptionId")
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_DEFAULT_CALL_SUB_ID, subscriptionId)
+            .apply()
+    }
+
+    fun getEffectiveDefaultCallSubId(context: Context): Int {
+        val saved = getSavedDefaultCallSimId(context)
+        if (saved != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            val active = getActiveSims(context)
+            if (active.isEmpty() || active.any { it.subscriptionId == saved }) {
+                return saved
+            }
+        }
+        return SubscriptionManager.INVALID_SUBSCRIPTION_ID
     }
 
     /**

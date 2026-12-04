@@ -59,6 +59,11 @@ object CommandParser {
         RegexOption.IGNORE_CASE
     )
 
+    private val CALL_FROM_SIM_SUFFIX_REGEX = Regex(
+        """^(.+?)\s+from\s+(sim\s*\d+|[a-zA-Z0-9_-]+)$""",
+        RegexOption.IGNORE_CASE
+    )
+
     private val CALL_REGEX = Regex(
         """^(?:please\s+)?(?:call|phone|dial|ring)\s+(.+)$""",
         RegexOption.IGNORE_CASE
@@ -77,6 +82,8 @@ object CommandParser {
         if (trimmed.isEmpty()) return ParsedCommand.Unknown(input)
 
         val parsed = parseAlarm(trimmed)
+            ?: parseCallControl(trimmed)
+            ?: parseRedial(trimmed)
             ?: parseWhatsApp(trimmed)
             ?: parseSms(trimmed)
             ?: parseCall(trimmed)
@@ -216,11 +223,46 @@ object CommandParser {
         }
     }
 
+    private fun parseCallControl(text: String): ParsedCommand.CallControl? {
+        val lower = text.lowercase()
+        val action = when (lower) {
+            "speaker on", "turn on speaker", "turn speaker on" -> CallControlAction.SPEAKER_ON
+            "speaker off", "turn off speaker", "turn speaker off" -> CallControlAction.SPEAKER_OFF
+            "mute", "mute call", "mute mic" -> CallControlAction.MUTE
+            "unmute", "unmute call", "unmute mic" -> CallControlAction.UNMUTE
+            "end call", "hang up", "disconnect call", "cut the call" -> CallControlAction.END_CALL
+            "answer", "answer call", "pick up", "pick up call" -> CallControlAction.ANSWER
+            "reject", "reject call", "decline", "decline call" -> CallControlAction.REJECT
+            else -> null
+        } ?: return null
+        return ParsedCommand.CallControl(action)
+    }
+
+    private fun parseRedial(text: String): ParsedCommand.Redial? {
+        val lower = text.lowercase()
+        return when {
+            lower == "call back" || lower == "redial" || lower == "call last number" ->
+                ParsedCommand.Redial(RedialType.LAST_CALL)
+            lower.contains("last missed call") || lower.contains("missed call") && lower.startsWith("call") ->
+                ParsedCommand.Redial(RedialType.LAST_MISSED)
+            lower.contains("last caller") || lower.contains("who called") ->
+                ParsedCommand.Redial(RedialType.LAST_INCOMING)
+            else -> null
+        }
+    }
+
     private fun parseCall(text: String): ParsedCommand.CallContact? {
         val match = CALL_REGEX.matchEntire(text) ?: return null
-        val contact = match.groupValues[1].trim()
-        if (contact.isEmpty()) return null
-        return ParsedCommand.CallContact(contactQuery = contact)
+        val raw = match.groupValues[1].trim()
+        if (raw.isEmpty()) return null
+        val simMatch = CALL_FROM_SIM_SUFFIX_REGEX.matchEntire(raw)
+        return if (simMatch != null) {
+            val contact = simMatch.groupValues[1].trim()
+            val sim = simMatch.groupValues[2].trim()
+            if (contact.isNotEmpty()) ParsedCommand.CallContact(contact, sim) else null
+        } else {
+            ParsedCommand.CallContact(contactQuery = raw)
+        }
     }
 
     private fun parseOpenApp(

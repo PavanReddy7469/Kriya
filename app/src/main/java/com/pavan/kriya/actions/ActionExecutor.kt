@@ -4,6 +4,7 @@ import android.content.Context
 import android.telephony.SubscriptionManager
 import android.util.Log
 import com.pavan.kriya.data.AppResolver
+import com.pavan.kriya.data.ContactMatch
 import com.pavan.kriya.data.ContactResolver
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.parser.CommandParser
@@ -22,12 +23,21 @@ data class SimChoice(
     val execute: () -> ActionResult
 )
 
+data class ChoiceOption(
+    val label: String,
+    val nextOutcome: () -> ExecutionOutcome
+)
+
 sealed class ExecutionOutcome {
     data class Executed(val result: ActionResult) : ExecutionOutcome()
     data class NeedsConfirmation(val pending: PendingConfirmation) : ExecutionOutcome()
     data class NeedsSimChoice(
         val summary: String,
         val options: List<SimChoice>
+    ) : ExecutionOutcome()
+    data class NeedsChoice(
+        val summary: String,
+        val options: List<ChoiceOption>
     ) : ExecutionOutcome()
 }
 
@@ -63,25 +73,66 @@ class ActionExecutor(private val context: Context) {
                 }
             }
 
-            is ParsedCommand.CallContact -> {
-                val contact = contactResolver.resolve(cmd.contactQuery)
-                if (contact == null) {
+            is ParsedCommand.CallControl -> {
+                ExecutionOutcome.Executed(
+                    IntentActions.performCallControl(context, cmd.action)
+                )
+            }
+
+            is ParsedCommand.Redial -> {
+                val last = CallHelper.getLastCall(context, cmd.type)
+                if (last == null) {
                     ExecutionOutcome.Executed(
-                        ActionResult.Failure("Contact not found: \"${cmd.contactQuery}\"")
+                        ActionResult.Failure("No recent call found (check Call Log permission)")
                     )
                 } else {
-                    ExecutionOutcome.NeedsConfirmation(
-                        PendingConfirmation(
-                            summary = "Call ${contact.displayName} (${contact.phoneNumber})?",
-                            execute = {
-                                IntentActions.callContact(
-                                    context,
-                                    contact.displayName,
-                                    contact.phoneNumber
-                                )
+                    prepareCallWithSimAndConfirm(last, simQuery = null)
+                }
+            }
+
+            is ParsedCommand.CallContact -> {
+                Log.d("Kriya", "Handling CallContact query=\"${cmd.contactQuery}\", sim=${cmd.simQuery}")
+                val matches = contactResolver.resolveAll(cmd.contactQuery)
+                when {
+                    matches.isEmpty() -> {
+                        val topContacts = contactResolver.getTopContacts(6)
+                        if (topContacts.isEmpty()) {
+                            ExecutionOutcome.Executed(
+                                ActionResult.Failure("Contact not found: \"${cmd.contactQuery}\"")
+                            )
+                        } else {
+                            Log.i("Kriya", "Unknown contact \"${cmd.contactQuery}\"; asking Who is X?")
+                            ExecutionOutcome.NeedsChoice(
+                                summary = "Who is ${cmd.contactQuery}? Pick a contact to save as alias:",
+                                options = topContacts.map { c ->
+                                    ChoiceOption("${c.displayName} (${c.phoneNumber})") {
+                                        contactResolver.setAlias(
+                                            cmd.contactQuery,
+                                            c.displayName,
+                                            c.phoneNumber
+                                        )
+                                        prepareCallWithSimAndConfirm(c, cmd.simQuery)
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    matches.size > 1 -> {
+                        Log.i("Kriya", "Multiple matches (${matches.size}) for \"${cmd.contactQuery}\"")
+                        ExecutionOutcome.NeedsChoice(
+                            summary = "Multiple contacts match \"${cmd.contactQuery}\". Which one?",
+                            options = matches.take(5).map { c ->
+                                ChoiceOption("${c.displayName} (${c.phoneNumber})") {
+                                    prepareCallWithSimAndConfirm(c, cmd.simQuery)
+                                }
                             }
                         )
-                    )
+                    }
+
+                    else -> {
+                        prepareCallWithSimAndConfirm(matches.first(), cmd.simQuery)
+                    }
                 }
             }
 
@@ -210,5 +261,81 @@ class ActionExecutor(private val context: Context) {
                 )
             }
         }
+    }
+
+    private fun prepareCallWithSimAndConfirm(
+        contact: ContactMatch,
+        simQuery: String?
+    ): ExecutionOutcome {
+        val activeSims = SimHelper.getActiveSims(context)
+
+        if (!simQuery.isNullOrBlank()) {
+            val matchedSim = SimHelper.resolveSimQuery(context, simQuery)
+            if (matchedSim == null) {
+                return ExecutionOutcome.Executed(
+                    ActionResult.Failure("SIM not found: \"$simQuery\"")
+                )
+            }
+            return ExecutionOutcome.NeedsConfirmation(
+                PendingConfirmation(
+                    summary = "Call ${contact.displayName} (${contact.phoneNumber}) via ${matchedSim.label()}?",
+                    execute = {
+                        IntentActions.callContact(
+                            context,
+                            contact.displayName,
+                            contact.phoneNumber,
+                            matchedSim.subscriptionId
+                        )
+                    }
+                )
+            )
+        }
+
+        val defaultCallSubId = SimHelper.getEffectiveDefaultCallSubId(context)
+        if (defaultCallSubId == SubscriptionManager.INVALID_SUBSCRIPTION_ID && activeSims.size >= 2) {
+            return ExecutionOutcome.NeedsChoice(
+                summary = "Pick SIM to call ${contact.displayName} (${contact.phoneNumber}):",
+                options = activeSims.map { sim ->
+                    ChoiceOption(sim.label()) {
+                        ExecutionOutcome.NeedsConfirmation(
+                            PendingConfirmation(
+                                summary = "Call ${contact.displayName} (${contact.phoneNumber}) via ${sim.label()}?",
+                                execute = {
+                                    IntentActions.callContact(
+                                        context,
+                                        contact.displayName,
+                                        contact.phoneNumber,
+                                        sim.subscriptionId
+                                    )
+                                }
+                            )
+                        )
+                    }
+                }
+            )
+        }
+
+        val simLabel = activeSims.firstOrNull { it.subscriptionId == defaultCallSubId }?.label()
+            ?: activeSims.firstOrNull()?.label()
+            ?: "Default SIM"
+        val subId = if (defaultCallSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            defaultCallSubId
+        } else {
+            activeSims.firstOrNull()?.subscriptionId
+        }
+
+        return ExecutionOutcome.NeedsConfirmation(
+            PendingConfirmation(
+                summary = "Call ${contact.displayName} (${contact.phoneNumber}) via $simLabel?",
+                execute = {
+                    IntentActions.callContact(
+                        context,
+                        contact.displayName,
+                        contact.phoneNumber,
+                        subId
+                    )
+                }
+            )
+        )
     }
 }

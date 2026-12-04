@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
@@ -17,7 +18,11 @@ data class PermissionStatus(
     val phoneStateGranted: Boolean,
     val notificationsGranted: Boolean,
     val overlayGranted: Boolean,
-    val accessibilityGranted: Boolean
+    val accessibilityGranted: Boolean,
+    val batteryUnrestricted: Boolean,
+    val recordAudioGranted: Boolean,
+    val callLogGranted: Boolean,
+    val answerCallsGranted: Boolean
 ) {
     val allCoreGranted: Boolean
         get() = contactsGranted && phoneGranted && smsGranted && overlayGranted && notificationsGranted
@@ -40,8 +45,17 @@ object PermissionHelper {
                 true
             },
             overlayGranted = Settings.canDrawOverlays(context),
-            accessibilityGranted = isAccessibilityServiceEnabled(context)
+            accessibilityGranted = isAccessibilityServiceEnabled(context),
+            batteryUnrestricted = isBatteryOptimizationIgnored(context),
+            recordAudioGranted = hasPermission(context, Manifest.permission.RECORD_AUDIO),
+            callLogGranted = hasPermission(context, Manifest.permission.READ_CALL_LOG),
+            answerCallsGranted = hasPermission(context, Manifest.permission.ANSWER_PHONE_CALLS)
         )
+    }
+
+    fun isBatteryOptimizationIgnored(context: Context): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
     fun hasPermission(context: Context, permission: String): Boolean {
