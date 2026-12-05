@@ -1,13 +1,16 @@
 package com.pavan.kriya.voice
 
 import android.content.Context
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.pavan.kriya.data.SettingsStore
 import java.util.Locale
 
 /**
- * Offline TextToSpeech helper using an en-IN voice for short spoken confirmations.
+ * Offline TextToSpeech helper using an en-IN voice plus short listening chimes.
  */
 class VoiceFeedback(private val context: Context) {
 
@@ -22,6 +25,20 @@ class VoiceFeedback(private val context: Context) {
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.setLanguage(Locale.ENGLISH)
                 }
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        isCurrentlySpeaking = true
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        isCurrentlySpeaking = false
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        isCurrentlySpeaking = false
+                    }
+                })
                 isReady = true
                 Log.d(TAG, "VoiceFeedback TTS ready (en-IN)")
             } else {
@@ -34,10 +51,30 @@ class VoiceFeedback(private val context: Context) {
         if (!SettingsStore.isSpeakResponses(context)) return
         if (!isReady || text.isBlank()) return
         Log.d(TAG, "TTS speak: \"$text\"")
+        isCurrentlySpeaking = true
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "kriya_${System.currentTimeMillis()}")
     }
 
+    fun playStartChime() {
+        playTone(ToneGenerator.TONE_PROP_BEEP, 120)
+    }
+
+    fun playEndChime() {
+        playTone(ToneGenerator.TONE_PROP_ACK, 120)
+    }
+
+    private fun playTone(tone: Int, durationMs: Int) {
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+            tg.startTone(tone, durationMs)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                runCatching { tg.release() }
+            }, (durationMs + 80).toLong())
+        }
+    }
+
     fun shutdown() {
+        isCurrentlySpeaking = false
         runCatching {
             tts?.stop()
             tts?.shutdown()
@@ -48,5 +85,9 @@ class VoiceFeedback(private val context: Context) {
 
     companion object {
         private const val TAG = "Kriya"
+
+        @Volatile
+        var isCurrentlySpeaking: Boolean = false
+            private set
     }
 }

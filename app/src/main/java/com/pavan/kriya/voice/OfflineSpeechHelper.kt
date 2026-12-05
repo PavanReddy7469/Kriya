@@ -35,7 +35,7 @@ class OfflineSpeechHelper(private val context: Context) {
             return
         }
 
-        if (!HeadsetAudioHelper.hasWiredHeadsetMic(context)) {
+        if (!HeadsetAudioHelper.hasAnyHeadsetMic(context)) {
             onError("Plug in earphones for voice")
             return
         }

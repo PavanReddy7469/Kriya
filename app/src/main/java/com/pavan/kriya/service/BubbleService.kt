@@ -94,7 +94,7 @@ class BubbleService : Service() {
     private var mediaSession: MediaSession? = null
     private var mediaKeyDownJob: Job? = null
     private var mediaKeyLongPressed = false
-    private var onHeadsetChangedUi: ((Boolean) -> Unit)? = null
+    private var onHeadsetChangedUi: ((HeadsetAudioHelper.HeadsetSource) -> Unit)? = null
     private var lastCommandWasVoice = false
     private var creatingRoutineName: String? = null
     private val creatingRoutineSteps = mutableListOf<String>()
@@ -130,8 +130,8 @@ class BubbleService : Service() {
         serviceScope.launch { routineRepository.ensureStarterRoutines() }
         speechHelper = OfflineSpeechHelper(applicationContext)
         voiceFeedback = VoiceFeedback(applicationContext)
-        headsetCallback = HeadsetAudioHelper.registerHeadsetCallback(applicationContext) { hasHeadset ->
-            onHeadsetChangedUi?.invoke(hasHeadset)
+        headsetCallback = HeadsetAudioHelper.registerHeadsetCallback(applicationContext) { source ->
+            onHeadsetChangedUi?.invoke(source)
         }
         setupMediaSession()
         isRunning = true
@@ -202,6 +202,9 @@ class BubbleService : Service() {
                     }
                 }
             }
+            ACTION_WAKE_WORD_TRIGGER -> {
+                triggerWakeWordListening()
+            }
         }
         return START_STICKY
     }
@@ -265,7 +268,9 @@ class BubbleService : Service() {
         stopAgentLoop()
         speechHelper.stop()
         voiceFeedback.shutdown()
-        HeadsetAudioHelper.unregisterHeadsetCallback(applicationContext, headsetCallback)
+        headsetCallback?.let { cb ->
+            (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.unregisterAudioDeviceCallback(cb)
+        }
         headsetCallback = null
         mediaKeyDownJob?.cancel()
         runCatching {
@@ -333,21 +338,63 @@ class BubbleService : Service() {
     }
 
     private fun triggerVoiceFromMediaButton() {
-        if (!HeadsetAudioHelper.hasWiredHeadsetMic(this)) {
+        if (!HeadsetAudioHelper.hasAnyHeadsetMic(this)) {
             Toast.makeText(applicationContext, "Plug in earphones for voice", Toast.LENGTH_SHORT).show()
             return
         }
         if (!isPanelVisible && Settings.canDrawOverlays(this)) {
             showCommandPanel()
         }
-        voiceFeedback.speak("Okay")
+        HeadsetAudioHelper.preferHeadsetMic(this)
+        voiceFeedback.playStartChime()
         speechHelper.startListening(
             onPartial = { },
             onFinal = { finalText ->
+                voiceFeedback.playEndChime()
+                HeadsetAudioHelper.clearPreferredMic(this)
                 lastCommandWasVoice = true
                 handleExternalCommand(finalText)
             },
             onError = { err ->
+                voiceFeedback.playEndChime()
+                HeadsetAudioHelper.clearPreferredMic(this)
+                voiceFeedback.speak(err)
+                Toast.makeText(applicationContext, err, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun triggerWakeWordListening() {
+        if (!HeadsetAudioHelper.hasAnyHeadsetMic(this)) {
+            return
+        }
+        if (!isPanelVisible && Settings.canDrawOverlays(this)) {
+            showCommandPanel()
+        }
+        HeadsetAudioHelper.preferHeadsetMic(this)
+        voiceFeedback.playStartChime()
+        val timeoutJob = serviceScope.launch {
+            delay(6_000L)
+            if (speechHelper.isListening()) {
+                speechHelper.stop()
+                voiceFeedback.playEndChime()
+                HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
+                Toast.makeText(applicationContext, "Listening timed out", Toast.LENGTH_SHORT).show()
+            }
+        }
+        speechHelper.startListening(
+            onPartial = { },
+            onFinal = { finalText ->
+                timeoutJob.cancel()
+                voiceFeedback.playEndChime()
+                HeadsetAudioHelper.clearPreferredMic(this)
+                lastCommandWasVoice = true
+                handleExternalCommand(finalText)
+            },
+            onError = { err ->
+                timeoutJob.cancel()
+                voiceFeedback.playEndChime()
+                HeadsetAudioHelper.clearPreferredMic(this)
                 voiceFeedback.speak(err)
                 Toast.makeText(applicationContext, err, Toast.LENGTH_SHORT).show()
             }
@@ -937,23 +984,32 @@ class BubbleService : Service() {
         }
 
         val micBtn = Button(this).apply {
-            fun refreshHeadsetUi(hasHeadset: Boolean) {
+            fun refreshHeadsetUi(source: HeadsetAudioHelper.HeadsetSource) {
+                val hasHeadset = source != HeadsetAudioHelper.HeadsetSource.None
                 isEnabled = hasHeadset
-                text = if (hasHeadset) "🎤 Voice" else "Plug in earphones for voice"
+                text = when (source) {
+                    HeadsetAudioHelper.HeadsetSource.Wired -> "🎤 Voice (Wired)"
+                    is HeadsetAudioHelper.HeadsetSource.Bluetooth -> "🎤 Voice (BT)"
+                    HeadsetAudioHelper.HeadsetSource.None -> "Plug in earphones for voice"
+                }
                 setTextColor(Color.WHITE)
                 setBackgroundColor(
                     Color.parseColor(if (hasHeadset) "#6D28D9" else "#475569")
                 )
             }
-            refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
-            onHeadsetChangedUi = { hasHeadset -> refreshHeadsetUi(hasHeadset) }
+            refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
+            onHeadsetChangedUi = { source -> refreshHeadsetUi(source) }
 
             setOnClickListener {
                 if (speechHelper.isListening()) {
                     speechHelper.stop()
-                    refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+                    voiceFeedback.playEndChime()
+                    HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
+                    refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
                     return@setOnClickListener
                 }
+                HeadsetAudioHelper.preferHeadsetMic(this@BubbleService)
+                voiceFeedback.playStartChime()
                 text = "Listening…"
                 statusText.text = "Listening (${SettingsStore.getVoiceLanguage(this@BubbleService)})…"
                 speechHelper.startListening(
@@ -962,14 +1018,18 @@ class BubbleService : Service() {
                         inputBox.setSelection(partial.length)
                     },
                     onFinal = { finalText ->
-                        refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+                        voiceFeedback.playEndChime()
+                        HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
+                        refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
                         inputBox.setText(finalText)
                         inputBox.setSelection(finalText.length)
                         voiceFeedback.speak("Okay")
                         submitCommand(fromVoice = true)
                     },
                     onError = { err ->
-                        refreshHeadsetUi(HeadsetAudioHelper.hasWiredHeadsetMic(this@BubbleService))
+                        voiceFeedback.playEndChime()
+                        HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
+                        refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
                         statusText.text = err
                         voiceFeedback.speak(err)
                     }
@@ -1835,6 +1895,7 @@ class BubbleService : Service() {
         const val ACTION_ASK_KRIYA = "com.pavan.kriya.ACTION_ASK_KRIYA"
         const val ACTION_RUN_TASK = "com.pavan.kriya.ACTION_RUN_TASK"
         const val ACTION_RUN_ROUTINE = "com.pavan.kriya.ACTION_RUN_ROUTINE"
+        const val ACTION_WAKE_WORD_TRIGGER = "com.pavan.kriya.ACTION_WAKE_WORD_TRIGGER"
         const val EXTRA_TASK_TEXT = "extra_task_text"
         const val EXTRA_ROUTINE_NAME = "extra_routine_name"
 

@@ -2,6 +2,8 @@ package com.pavan.kriya
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -55,6 +57,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -90,6 +93,8 @@ import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.service.BubbleService
 import com.pavan.kriya.service.RoutineScheduler
 import com.pavan.kriya.ui.theme.KriyaTheme
+import com.pavan.kriya.voice.HeadsetAudioHelper
+import com.pavan.kriya.voice.WakeWordService
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -128,6 +133,20 @@ fun KriyaSetupScreen() {
     var bubbleOpacity by remember { mutableFloatStateOf(SettingsStore.getBubbleIdleOpacity(context)) }
     var speakResponses by remember { mutableStateOf(SettingsStore.isSpeakResponses(context)) }
     var voiceLanguage by remember { mutableStateOf(SettingsStore.getVoiceLanguage(context)) }
+    var wakeWordEnabled by remember { mutableStateOf(SettingsStore.isWakeWordEnabled(context)) }
+    var wakeWordOverBt by remember { mutableStateOf(SettingsStore.isWakeWordOverBluetooth(context)) }
+    var listenHeadsetOnly by remember { mutableStateOf(SettingsStore.isListenHeadsetOnly(context)) }
+    var wakeSensitivity by remember { mutableStateOf(SettingsStore.getWakeSensitivity(context)) }
+    var autoStopScreenOff30Min by remember { mutableStateOf(SettingsStore.isAutoStopScreenOff30Min(context)) }
+    var listeningTimeTodayMs by remember { mutableLongStateOf(SettingsStore.getListeningTimeTodayMs(context)) }
+    var activeAudioSourceLabel by remember { mutableStateOf(HeadsetAudioHelper.getActiveSourceLabel(context)) }
+    var wakeWordRunning by remember { mutableStateOf(WakeWordService.isRunning) }
+    var bluetoothGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        )
+    }
 
     val modelStatus by LlmManager.status.collectAsState()
     var savedModelPath by remember { mutableStateOf(LlmManager.getSavedModelPath(context)) }
@@ -181,6 +200,21 @@ fun KriyaSetupScreen() {
     ) {
         status = PermissionHelper.getStatus(context)
         activeSims = SimHelper.getActiveSims(context)
+        bluetoothGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        activeAudioSourceLabel = HeadsetAudioHelper.getActiveSourceLabel(context)
+    }
+
+    DisposableEffect(context) {
+        val cb = HeadsetAudioHelper.registerHeadsetCallback(context) {
+            activeAudioSourceLabel = HeadsetAudioHelper.getActiveSourceLabel(context)
+        }
+        onDispose {
+            cb?.let {
+                (context.getSystemService(android.content.Context.AUDIO_SERVICE) as? AudioManager)
+                    ?.unregisterAudioDeviceCallback(it)
+            }
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -188,6 +222,11 @@ fun KriyaSetupScreen() {
             if (event == Lifecycle.Event.ON_RESUME) {
                 status = PermissionHelper.getStatus(context)
                 bubbleRunning = BubbleService.isRunning
+                wakeWordRunning = WakeWordService.isRunning
+                listeningTimeTodayMs = SettingsStore.getListeningTimeTodayMs(context)
+                activeAudioSourceLabel = HeadsetAudioHelper.getActiveSourceLabel(context)
+                bluetoothGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
                 activeSims = SimHelper.getActiveSims(context)
                 savedDefaultSimId = SimHelper.getSavedDefaultSimId(context)
                 savedDefaultCallSimId = SimHelper.getSavedDefaultCallSimId(context)
@@ -614,12 +653,64 @@ fun KriyaSetupScreen() {
 
                 PermissionRow(
                     title = "Microphone (Voice)",
-                    subtitle = "Offline voice commands via wired earphones",
+                    subtitle = "Offline voice commands via wired or Bluetooth headset",
                     granted = status.recordAudioGranted,
                     onGrantClick = {
                         runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                     }
                 )
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PermissionRow(
+                        title = "Bluetooth Headset",
+                        subtitle = "Detect Bluetooth headset name & audio routing",
+                        granted = bluetoothGranted,
+                        onGrantClick = {
+                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+                        }
+                    )
+                }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Active audio source: $activeAudioSourceLabel",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    if (!status.recordAudioGranted) {
+                                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                        return@Button
+                                    }
+                                    val intent = Intent(context, WakeWordService::class.java).apply {
+                                        action = if (wakeWordRunning) WakeWordService.ACTION_STOP else WakeWordService.ACTION_START
+                                    }
+                                    if (!wakeWordRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        context.startForegroundService(intent)
+                                    } else {
+                                        context.startService(intent)
+                                    }
+                                    wakeWordRunning = !wakeWordRunning
+                                }
+                            ) {
+                                Text(if (wakeWordRunning) "Stop \"Hey Kriya\"" else "Start \"Hey Kriya\"")
+                            }
+                        }
+                    }
+                }
 
                 PermissionRow(
                     title = "Call Log & Call Control",
@@ -1343,6 +1434,145 @@ fun KriyaSetupScreen() {
                                 }
                             }
                         }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("\"Hey Kriya\" wake word", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Offline Vosk wake-word listener (headset mic)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = wakeWordEnabled,
+                                onCheckedChange = { checked ->
+                                    wakeWordEnabled = checked
+                                    SettingsStore.setWakeWordEnabled(context, checked)
+                                    if (checked && status.recordAudioGranted) {
+                                        val i = Intent(context, WakeWordService::class.java).apply {
+                                            action = WakeWordService.ACTION_START
+                                        }
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            context.startForegroundService(i)
+                                        } else {
+                                            context.startService(i)
+                                        }
+                                        wakeWordRunning = true
+                                    } else if (!checked && WakeWordService.isRunning) {
+                                        context.startService(
+                                            Intent(context, WakeWordService::class.java).apply {
+                                                action = WakeWordService.ACTION_STOP
+                                            }
+                                        )
+                                        wakeWordRunning = false
+                                    }
+                                }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Wake word over Bluetooth", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Warning: lowers music quality and drains earbud battery",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFD97706)
+                                )
+                            }
+                            Switch(
+                                checked = wakeWordOverBt,
+                                onCheckedChange = { checked ->
+                                    wakeWordOverBt = checked
+                                    SettingsStore.setWakeWordOverBluetooth(context, checked)
+                                }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Listen only when a headset is connected", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Never uses the built-in phone mic",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = listenHeadsetOnly,
+                                onCheckedChange = { checked ->
+                                    listenHeadsetOnly = checked
+                                    SettingsStore.setListenHeadsetOnly(context, checked)
+                                }
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Wake word sensitivity", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf("low" to "Low", "medium" to "Medium", "high" to "High").forEach { (key, label) ->
+                                    if (wakeSensitivity == key) {
+                                        Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                            Text(label)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                wakeSensitivity = key
+                                                SettingsStore.setWakeSensitivity(context, key)
+                                            }
+                                        ) {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto-stop after 30 min idle when screen off", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Saves battery if you forget to stop listening",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = autoStopScreenOff30Min,
+                                onCheckedChange = { checked ->
+                                    autoStopScreenOff30Min = checked
+                                    SettingsStore.setAutoStopScreenOff30Min(context, checked)
+                                }
+                            )
+                        }
+
+                        val totalSec = listeningTimeTodayMs / 1000L
+                        Text(
+                            text = "Listening time today: ${totalSec / 60L}m ${totalSec % 60L}s",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
