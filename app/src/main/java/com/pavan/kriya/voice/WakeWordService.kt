@@ -68,7 +68,7 @@ class WakeWordService : Service() {
     private var listenJob: Job? = null
     private var voskModel: Model? = null
     private var headsetCallback: AudioDeviceCallback? = null
-    private var activeSource: HeadsetAudioHelper.HeadsetSource = HeadsetAudioHelper.HeadsetSource.None
+    private var activeSource: HeadsetSource = HeadsetSource.None
 
     @Volatile
     private var screenOffAtMs: Long = 0L
@@ -332,10 +332,10 @@ class WakeWordService : Service() {
 
         val source = HeadsetAudioHelper.getActiveSource(this)
         activeSource = source
-        if (SettingsStore.isListenHeadsetOnly(this) && source == HeadsetAudioHelper.HeadsetSource.None) {
+        if (SettingsStore.isListenHeadsetOnly(this) && source is HeadsetSource.None) {
             return false
         }
-        if (source == HeadsetAudioHelper.HeadsetSource.Bluetooth && !SettingsStore.isWakeWordOverBluetooth(this)) {
+        if (source is HeadsetSource.Bluetooth && !SettingsStore.isWakeWordOverBluetooth(this)) {
             return false
         }
         return true
@@ -448,17 +448,17 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun statusTextForSource(source: HeadsetAudioHelper.HeadsetSource): String {
+    private fun statusTextForSource(source: HeadsetSource): String {
         return when (source) {
-            is HeadsetAudioHelper.HeadsetSource.Wired -> "Listening on Wired headset for \"Hey Kriya\""
-            is HeadsetAudioHelper.HeadsetSource.Bluetooth -> {
+            is HeadsetSource.Wired -> "Listening on Wired headset for \"Hey Kriya\""
+            is HeadsetSource.Bluetooth -> {
                 if (SettingsStore.isWakeWordOverBluetooth(this)) {
-                    "Listening on Bluetooth (${source.deviceName}) for \"Hey Kriya\""
+                    "Listening on Bluetooth (${source.name}) for \"Hey Kriya\""
                 } else {
                     "Paused — Bluetooth wake word disabled in Settings"
                 }
             }
-            HeadsetAudioHelper.HeadsetSource.None -> {
+            is HeadsetSource.None -> {
                 if (SettingsStore.isListenHeadsetOnly(this)) {
                     "Paused — plug in or connect a headset"
                 } else {

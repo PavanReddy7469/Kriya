@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioDeviceCallback
+import android.media.AudioManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
@@ -60,6 +61,7 @@ import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.parser.CommandParser
 import com.pavan.kriya.parser.ParsedCommand
 import com.pavan.kriya.voice.HeadsetAudioHelper
+import com.pavan.kriya.voice.HeadsetSource
 import com.pavan.kriya.voice.OfflineSpeechHelper
 import com.pavan.kriya.voice.VoiceFeedback
 import kotlinx.coroutines.CompletableDeferred
@@ -94,7 +96,7 @@ class BubbleService : Service() {
     private var mediaSession: MediaSession? = null
     private var mediaKeyDownJob: Job? = null
     private var mediaKeyLongPressed = false
-    private var onHeadsetChangedUi: ((HeadsetAudioHelper.HeadsetSource) -> Unit)? = null
+    private var onHeadsetChangedUi: ((HeadsetSource) -> Unit)? = null
     private var lastCommandWasVoice = false
     private var creatingRoutineName: String? = null
     private val creatingRoutineSteps = mutableListOf<String>()
@@ -269,7 +271,8 @@ class BubbleService : Service() {
         speechHelper.stop()
         voiceFeedback.shutdown()
         headsetCallback?.let { cb ->
-            (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.unregisterAudioDeviceCallback(cb)
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.unregisterAudioDeviceCallback(cb)
         }
         headsetCallback = null
         mediaKeyDownJob?.cancel()
@@ -984,13 +987,13 @@ class BubbleService : Service() {
         }
 
         val micBtn = Button(this).apply {
-            fun refreshHeadsetUi(source: HeadsetAudioHelper.HeadsetSource) {
-                val hasHeadset = source != HeadsetAudioHelper.HeadsetSource.None
+            fun refreshHeadsetUi(source: HeadsetSource) {
+                val hasHeadset = source !is HeadsetSource.None
                 isEnabled = hasHeadset
                 text = when (source) {
-                    HeadsetAudioHelper.HeadsetSource.Wired -> "🎤 Voice (Wired)"
-                    is HeadsetAudioHelper.HeadsetSource.Bluetooth -> "🎤 Voice (BT)"
-                    HeadsetAudioHelper.HeadsetSource.None -> "Plug in earphones for voice"
+                    is HeadsetSource.Wired -> "🎤 Voice (Wired)"
+                    is HeadsetSource.Bluetooth -> "🎤 Voice (BT)"
+                    is HeadsetSource.None -> "Plug in earphones for voice"
                 }
                 setTextColor(Color.WHITE)
                 setBackgroundColor(
