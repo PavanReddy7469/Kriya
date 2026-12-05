@@ -11,3 +11,4 @@ Kriya is 100% offline and bundles or links the following open-source libraries:
 - **AndroidX Biometric (`androidx.biometric`)** — Apache License 2.0
 - **Kotlin Coroutines (`org.jetbrains.kotlinx:kotlinx-coroutines-android`)** — Apache License 2.0
 - **JUnit 4 (`junit:junit`)** — Eclipse Public License 1.0
+- **Plus Jakarta Sans** & **Noto Sans Telugu** (`res/font/*.ttf`) — SIL Open Font License 1.1

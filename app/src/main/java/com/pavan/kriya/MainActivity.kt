@@ -1,9 +1,11 @@
 package com.pavan.kriya
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
@@ -19,6 +21,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -51,6 +60,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,6 +81,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -111,6 +124,16 @@ import com.pavan.kriya.safety.PauseResumeOutcome
 import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.service.BubbleService
 import com.pavan.kriya.service.RoutineScheduler
+import com.pavan.kriya.ui.UiPrefs
+import com.pavan.kriya.ui.UiStrings
+import com.pavan.kriya.ui.components.OrbState
+import com.pavan.kriya.ui.screens.FriendlyEmptyState
+import com.pavan.kriya.ui.screens.HomeScreen
+import com.pavan.kriya.ui.screens.OnboardingScreen
+import com.pavan.kriya.ui.screens.OnboardingStep
+import com.pavan.kriya.ui.screens.SetupCheckItem
+import com.pavan.kriya.ui.screens.SetupStatusContent
+import com.pavan.kriya.ui.screens.SwipeableListItemCard
 import com.pavan.kriya.ui.theme.KriyaTheme
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.voice.HeadsetSource
@@ -123,8 +146,16 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         TeluguNormalizer.init(applicationContext)
         setContent {
-            KriyaTheme {
-                KriyaSetupScreen()
+            val ctx = LocalContext.current
+            var darkTheme by remember { mutableStateOf(UiPrefs.isDarkTheme(ctx)) }
+            KriyaTheme(darkTheme = darkTheme) {
+                KriyaSetupScreen(
+                    darkTheme = darkTheme,
+                    onDarkThemeChange = {
+                        darkTheme = it
+                        UiPrefs.setDarkTheme(ctx, it)
+                    }
+                )
             }
         }
     }
@@ -132,9 +163,22 @@ class MainActivity : FragmentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun KriyaSetupScreen() {
+fun KriyaSetupScreen(
+    darkTheme: Boolean = true,
+    onDarkThemeChange: (Boolean) -> Unit = {}
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var userName by remember { mutableStateOf(UiPrefs.getUserName(context)) }
+    var reduceAnimations by remember { mutableStateOf(UiPrefs.isReduceAnimations(context)) }
+    var uiLanguage by remember { mutableStateOf(UiPrefs.getUiLanguage(context)) }
+    var onboardingDone by remember { mutableStateOf(UiPrefs.isOnboardingDone(context)) }
+    var showConfetti by remember { mutableStateOf(false) }
+    var isAppForeground by remember { mutableStateOf(true) }
+    var isScreenOn by remember { mutableStateOf(true) }
+    val strings = remember(uiLanguage) { UiStrings.forLang(uiLanguage) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf(PermissionHelper.getStatus(context)) }
@@ -200,6 +244,8 @@ fun KriyaSetupScreen() {
     var showWizardDialog by remember { mutableStateOf(false) }
     var showSelfTestDialog by remember { mutableStateOf(false) }
     var showDryRunDialog by remember { mutableStateOf(false) }
+    var showSetupStatusDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
     var selfTestChecks by remember { mutableStateOf<List<SelfTestCheck>>(emptyList()) }
     var isRunningSelfTest by remember { mutableStateOf(false) }
     var dryRunResults by remember { mutableStateOf<List<DryRunCaseResult>>(emptyList()) }
@@ -384,6 +430,7 @@ fun KriyaSetupScreen() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                isAppForeground = true
                 status = PermissionHelper.getStatus(context)
                 bubbleRunning = BubbleService.isRunning
                 wakeWordRunning = WakeWordService.isRunning
@@ -397,10 +444,33 @@ fun KriyaSetupScreen() {
                 savedDefaultSimId = SimHelper.getSavedDefaultSimId(context)
                 savedDefaultCallSimId = SimHelper.getSavedDefaultCallSimId(context)
                 crashLogs = CrashLogger.getRecentCrashes(context)
+            } else if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                isAppForeground = false
             }
         }
+        val screenReceiver = object : BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context?, i: Intent?) {
+                when (i?.action) {
+                    Intent.ACTION_SCREEN_OFF -> isScreenOn = false
+                    Intent.ACTION_SCREEN_ON -> isScreenOn = true
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(screenReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            context.registerReceiver(screenReceiver, filter)
+        }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { context.unregisterReceiver(screenReceiver) }
+        }
     }
 
     pendingChoice?.let { (summary, options) ->
@@ -632,7 +702,7 @@ fun KriyaSetupScreen() {
                     controlGroups.forEach { (groupTitle, items) ->
                         Text(groupTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         items.forEach { cmd ->
-                            Text("• $cmd", style = MaterialTheme.typography.bodySmall)
+                            Text("â€¢ $cmd", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -714,7 +784,7 @@ fun KriyaSetupScreen() {
                             }
                         }
                     ) {
-                        Text(if (isRunningSelfTest) "Running checks…" else "Run all checks")
+                        Text(if (isRunningSelfTest) "Running checksâ€¦" else "Run all checks")
                     }
                     Column(
                         modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -816,7 +886,7 @@ fun KriyaSetupScreen() {
                             filtered.take(50).forEach { entry ->
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(8.dp)) {
-                                        Text("${entry.riskTier} • ${entry.appName} (${entry.stepsCount} steps)", fontWeight = FontWeight.SemiBold)
+                                        Text("${entry.riskTier} â€¢ ${entry.appName} (${entry.stepsCount} steps)", fontWeight = FontWeight.SemiBold)
                                         Text(entry.taskText, style = MaterialTheme.typography.bodySmall)
                                         Text(entry.outcome, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -1048,7 +1118,7 @@ fun KriyaSetupScreen() {
                                     mutable[idx - 1] = mutable[idx]
                                     mutable[idx] = tmp
                                     rSteps = mutable
-                                }) { Text("↑") }
+                                }) { Text("â†‘") }
                             }
                             if (idx < rSteps.lastIndex) {
                                 TextButton(onClick = {
@@ -1057,11 +1127,11 @@ fun KriyaSetupScreen() {
                                     mutable[idx + 1] = mutable[idx]
                                     mutable[idx] = tmp
                                     rSteps = mutable
-                                }) { Text("↓") }
+                                }) { Text("â†“") }
                             }
                             TextButton(onClick = {
                                 rSteps = rSteps.toMutableList().apply { removeAt(idx) }
-                            }) { Text("✕", color = Color(0xFFDC2626)) }
+                            }) { Text("âœ•", color = Color(0xFFDC2626)) }
                         }
                     }
                     Row(
@@ -1115,587 +1185,284 @@ fun KriyaSetupScreen() {
         )
     }
 
+    if (!onboardingDone) {
+        val onboardingSteps = listOf(
+            OnboardingStep("Welcome to Kriya", "Your 100% offline personal phone agent. No cloud, no internet permission.", true, "Continue") {},
+            OnboardingStep("Accessibility Service", "Reads visible UI labels and taps buttons when you run a task.", status.accessibilityGranted, "Grant") {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+            OnboardingStep("Notification Access", "Reads WhatsApp, Telegram & SMS notifications by voice (RAM only).", status.notificationAccessGranted, "Grant") {
+                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            },
+            OnboardingStep("Display Over Other Apps", "Shows the floating Kriya bubble & live task progress.", status.overlayGranted, "Grant") {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+            },
+            OnboardingStep("Battery Optimization", "Keeps the floating bubble responsive in the background.", status.batteryUnrestricted, "Set Unrestricted") {
+                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            },
+            OnboardingStep("Microphone", "Offline voice commands via wired or Bluetooth headset.", status.recordAudioGranted, "Grant") {
+                runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            },
+            OnboardingStep("On-Device AI Model", "Loads Gemma-4-E2B-it (.litertlm) for multi-step screen tasks.", !savedModelPath.isNullOrBlank(), "Select Model") {
+                modelPickerLauncher.launch(arrayOf("*/*"))
+            },
+            OnboardingStep("Telugu Speech Pack", "Download te-IN in Android Speech settings for Telugu voice commands.", true, "Open Settings") {
+                context.startActivity(Intent(Settings.ACTION_LOCALE_SETTINGS))
+            }
+        )
+        OnboardingScreen(
+            steps = onboardingSteps,
+            reduceAnimations = reduceAnimations,
+            onSkip = {
+                UiPrefs.setOnboardingDone(context, true)
+                onboardingDone = true
+            },
+            onFinish = {
+                UiPrefs.setOnboardingDone(context, true)
+                onboardingDone = true
+            }
+        )
+        return
+    }
+
+    if (showSetupStatusDialog) {
+        val setupChecks = listOf(
+            SetupCheckItem("Contacts", "Resolve names & aliases", status.contactsGranted) {
+                runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+            },
+            SetupCheckItem("Phone Calls", "Place calls offline", status.phoneGranted) {
+                runtimePermissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
+            },
+            SetupCheckItem("SMS", "Send text messages offline", status.smsGranted) {
+                runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
+            },
+            SetupCheckItem("Microphone", "Headset voice commands", status.recordAudioGranted) {
+                runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            },
+            SetupCheckItem("Notifications", "Bubble foreground service", status.notificationsGranted) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                }
+            },
+            SetupCheckItem("Overlay", "Floating bubble & preview", status.overlayGranted) {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+            },
+            SetupCheckItem("Accessibility Service", "Screen agent & WhatsApp Send", status.accessibilityGranted) {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+            SetupCheckItem("Notification Access", "Phase 5.3 messages by voice", status.notificationAccessGranted) {
+                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            },
+            SetupCheckItem("Battery Unrestricted", "Prevents background kill", status.batteryUnrestricted, "Settings") {
+                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        )
+        AlertDialog(
+            onDismissRequest = { showSetupStatusDialog = false },
+            title = { Text(strings.setupAndStatus) },
+            text = {
+                SetupStatusContent(
+                    checks = setupChecks,
+                    modelStatus = modelStatus,
+                    savedModelPath = savedModelPath,
+                    hasInternetPermission = hasInternetPermission,
+                    kriyaPauseState = kriyaPauseState,
+                    hasWriteSecure = hasWriteSecure,
+                    activeAudioSourceLabel = activeAudioSourceLabel,
+                    bubbleRunning = bubbleRunning,
+                    wakeWordRunning = wakeWordRunning,
+                    reduceAnimations = reduceAnimations,
+                    onLoadModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
+                    onReleaseModel = { coroutineScope.launch { LlmManager.release() } },
+                    onTogglePauseKriya = {
+                        val res = if (kriyaPauseState == KriyaAccessibilityState.ACTIVE) {
+                            KriyaPauseManager.pause(context)
+                        } else {
+                            KriyaPauseManager.resume(context)
+                        }
+                        val msg = when (res) {
+                            is PauseResumeOutcome.Success -> res.message
+                            is PauseResumeOutcome.NeedsPermission -> res.message
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        kriyaPauseState = KriyaPauseManager.getState(context)
+                        status = PermissionHelper.getStatus(context)
+                    },
+                    onCopyAdb = {
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("ADB Command", KriyaPauseManager.ADB_GRANT_CMD))
+                        Toast.makeText(context, "Copied ADB command", Toast.LENGTH_SHORT).show()
+                    },
+                    onToggleBubble = {
+                        val intent = Intent(context, BubbleService::class.java).apply {
+                            if (bubbleRunning) action = BubbleService.ACTION_STOP
+                        }
+                        if (bubbleRunning) {
+                            context.stopService(intent)
+                            bubbleRunning = false
+                        } else if (Settings.canDrawOverlays(context)) {
+                            ContextCompat.startForegroundService(context, intent)
+                            bubbleRunning = true
+                        } else {
+                            Toast.makeText(context, "Grant Display Over Other Apps first", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onToggleWakeWord = {
+                        if (!status.recordAudioGranted) {
+                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                        } else {
+                            val intent = Intent(context, WakeWordService::class.java).apply {
+                                action = if (wakeWordRunning) WakeWordService.ACTION_STOP else WakeWordService.ACTION_START
+                            }
+                            if (!wakeWordRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                context.startForegroundService(intent)
+                            } else {
+                                context.startService(intent)
+                            }
+                            wakeWordRunning = !wakeWordRunning
+                        }
+                    },
+                    onOpenWizard = { showSetupStatusDialog = false; showWizardDialog = true },
+                    onOpenSelfTest = {
+                        showSetupStatusDialog = false
+                        showSelfTestDialog = true
+                        if (selfTestChecks.isEmpty() && !isRunningSelfTest) {
+                            isRunningSelfTest = true
+                            coroutineScope.launch {
+                                selfTestChecks = SelfTestRunner.runAllChecks(context)
+                                isRunningSelfTest = false
+                            }
+                        }
+                    },
+                    onOpenDryRun = {
+                        showSetupStatusDialog = false
+                        dryRunResults = SelfTestRunner.runDryRunParserSuite()
+                        showDryRunDialog = true
+                    },
+                    onOpenAudit = { showSetupStatusDialog = false; showPermissionsAuditDialog = true },
+                    onOpenSafetyLog = { showSetupStatusDialog = false; requirePrivacyUnlock { showSafetyLogDialog = true } },
+                    onOpenCrashLogs = { showSetupStatusDialog = false; showCrashLogsDialog = true },
+                    onOpenPhoneControls = { showSetupStatusDialog = false; showPhoneControlsDialog = true }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showSetupStatusDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            title = { Text("${strings.historyTitle} (${historyItems.size})") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (historyItems.isEmpty()) {
+                        Text(strings.emptyHistory)
+                    } else {
+                        historyItems.take(30).forEach { item ->
+                            SwipeableListItemCard(
+                                icon = Icons.Default.List,
+                                title = item.taskText,
+                                subtitle = "${item.outcome} â€¢ ${item.timeTakenMs}ms",
+                                reduceAnimations = reduceAnimations,
+                                onClick = {
+                                    val runIntent = Intent(context, BubbleService::class.java).apply {
+                                        action = BubbleService.ACTION_RUN_TASK
+                                        putExtra(BubbleService.EXTRA_TASK_TEXT, item.taskText)
+                                    }
+                                    ContextCompat.startForegroundService(context, runIntent)
+                                    showHistoryDialog = false
+                                },
+                                onDelete = {}
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistoryDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Kriya — Offline Phone Agent") }
-            )
-        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.Build, contentDescription = "Setup") },
-                    label = { Text("Setup") }
+                val navItems = listOf(
+                    Triple(0, Icons.Default.PlayArrow, strings.navHome),
+                    Triple(1, Icons.Default.List, strings.navRoutines),
+                    Triple(2, Icons.Default.Build, strings.navSkills),
+                    Triple(3, Icons.Default.Star, strings.navMemory),
+                    Triple(4, Icons.Default.Settings, strings.navSettings)
                 )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { requirePrivacyUnlock { selectedTab = 1 } },
-                    icon = { Icon(Icons.Default.List, contentDescription = "History") },
-                    label = { Text("History") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.PlayArrow, contentDescription = "Routines") },
-                    label = { Text("Routines") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = { requirePrivacyUnlock { selectedTab = 3 } },
-                    icon = { Icon(Icons.Default.Star, contentDescription = "Memory") },
-                    label = { Text("Memory") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 4,
-                    onClick = { requirePrivacyUnlock { selectedTab = 4 } },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") }
-                )
+                navItems.forEach { (idx, icon, label) ->
+                    val selected = selectedTab == idx
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (selected && !reduceAnimations) 1.15f else 1f,
+                        label = "nav_scale_$idx"
+                    )
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = {
+                            if (idx in setOf(3, 4)) {
+                                requirePrivacyUnlock { selectedTab = idx }
+                            } else {
+                                selectedTab = idx
+                            }
+                        },
+                        icon = { Icon(icon, contentDescription = label, modifier = Modifier.scale(iconScale)) },
+                        label = { Text(label) }
+                    )
+                }
             }
         }
     ) { innerPadding ->
-        when (selectedTab) {
-            0 -> Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(16.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = when {
-                            overallStatus == "Ready" -> Color(0xFFDCFCE7)
-                            overallStatus.startsWith("Needs") -> Color(0xFFFEF3C7)
-                            else -> Color(0xFFFEE2E2)
-                        }
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Overall status: $overallStatus",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = { showWizardDialog = true }
-                            ) { Text("Wizard") }
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    showSelfTestDialog = true
-                                    if (selfTestChecks.isEmpty() && !isRunningSelfTest) {
-                                        isRunningSelfTest = true
-                                        coroutineScope.launch {
-                                            selfTestChecks = SelfTestRunner.runAllChecks(context)
-                                            isRunningSelfTest = false
-                                        }
-                                    }
-                                }
-                            ) { Text("Self-Test") }
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    dryRunResults = SelfTestRunner.runDryRunParserSuite()
-                                    showDryRunDialog = true
-                                }
-                            ) { Text("Dry-Run") }
-                        }
-                    }
+        AnimatedContent(
+            targetState = selectedTab,
+            transitionSpec = {
+                if (reduceAnimations) {
+                    fadeIn() togetherWith fadeOut()
+                } else {
+                    (fadeIn() + slideInHorizontally { it / 8 }) togetherWith (fadeOut() + slideOutHorizontally { -it / 8 })
                 }
-
-                Text(
-                    text = "Permissions & Setup",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                PermissionRow(
-                    title = "Contacts",
-                    subtitle = "Resolve names and aliases (e.g. amma -> Mom)",
-                    granted = status.contactsGranted,
-                    onGrantClick = {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
-                    }
-                )
-
-                PermissionRow(
-                    title = "Phone Calls",
-                    subtitle = "Place calls offline",
-                    granted = status.phoneGranted,
-                    onGrantClick = {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
-                    }
-                )
-
-                PermissionRow(
-                    title = "SMS",
-                    subtitle = "Send SMS messages offline",
-                    granted = status.smsGranted,
-                    onGrantClick = {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
-                    }
-                )
-
-                PermissionRow(
-                    title = "Phone State (Dual SIM)",
-                    subtitle = "Detect SIM 1 / SIM 2 carrier names and numbers",
-                    granted = status.phoneStateGranted,
-                    onGrantClick = {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE))
-                    }
-                )
-
-                PermissionRow(
-                    title = "Microphone (Voice)",
-                    subtitle = "Offline voice commands via wired or Bluetooth headset",
-                    granted = status.recordAudioGranted,
-                    onGrantClick = {
-                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                    }
-                )
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    PermissionRow(
-                        title = "Bluetooth Headset",
-                        subtitle = "Detect Bluetooth headset name & audio routing",
-                        granted = bluetoothGranted,
-                        onGrantClick = {
-                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
-                        }
-                    )
-                }
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Active audio source: $activeAudioSourceLabel",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    if (!status.recordAudioGranted) {
-                                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                        return@Button
-                                    }
-                                    val intent = Intent(context, WakeWordService::class.java).apply {
-                                        action = if (wakeWordRunning) WakeWordService.ACTION_STOP else WakeWordService.ACTION_START
-                                    }
-                                    if (!wakeWordRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                        context.startForegroundService(intent)
-                                    } else {
-                                        context.startService(intent)
-                                    }
-                                    wakeWordRunning = !wakeWordRunning
-                                }
-                            ) {
-                                Text(if (wakeWordRunning) "Stop \"Hey Kriya\"" else "Start \"Hey Kriya\"")
-                            }
-                        }
-                    }
-                }
-
-                PermissionRow(
-                    title = "Notification Access (Messages)",
-                    subtitle = "Read & reply to WhatsApp, Telegram, and SMS notifications",
-                    granted = status.notificationAccessGranted,
-                    onGrantClick = {
-                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    }
-                )
-
-                PermissionRow(
-                    title = "Call Log & Call Control",
-                    subtitle = "Smart redial and answer/end call commands",
-                    granted = status.callLogGranted && status.answerCallsGranted,
-                    onGrantClick = {
-                        runtimePermissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.READ_CALL_LOG,
-                                Manifest.permission.ANSWER_PHONE_CALLS
-                            )
-                        )
-                    }
-                )
-
-                PermissionRow(
-                    title = "Notifications",
-                    subtitle = "Required for foreground bubble service on Android 13+",
-                    granted = status.notificationsGranted,
-                    onGrantClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
-                        }
-                    }
-                )
-
-                PermissionRow(
-                    title = "Display Over Other Apps",
-                    subtitle = "Shows the draggable floating bubble",
-                    granted = status.overlayGranted,
-                    onGrantClick = {
-                        val intent = Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${context.packageName}")
-                        )
-                        context.startActivity(intent)
-                    }
-                )
-
-                PermissionRow(
-                    title = "Accessibility Service",
-                    subtitle = "Reads UI tree & taps WhatsApp Send button",
-                    granted = status.accessibilityGranted,
-                    onGrantClick = {
-                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    }
-                )
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val stateLabel = when (kriyaPauseState) {
-                            KriyaAccessibilityState.ACTIVE -> "Active"
-                            KriyaAccessibilityState.PAUSED -> "Paused"
-                            KriyaAccessibilityState.NEEDS_PERMISSION -> "Needs permission"
-                        }
-                        Text(
-                            text = "Pause Kriya Mode: $stateLabel",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    val outcome = if (kriyaPauseState == KriyaAccessibilityState.ACTIVE) {
-                                        KriyaPauseManager.pause(context)
-                                    } else {
-                                        KriyaPauseManager.resume(context)
-                                    }
-                                    val msg = when (outcome) {
-                                        is PauseResumeOutcome.Success -> outcome.message
-                                        is PauseResumeOutcome.NeedsPermission -> outcome.message
-                                    }
-                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    kriyaPauseState = KriyaPauseManager.getState(context)
-                                    status = PermissionHelper.getStatus(context)
-                                }
-                            ) {
-                                Text(if (kriyaPauseState == KriyaAccessibilityState.ACTIVE) "Pause Kriya" else "Resume Kriya")
-                            }
-                        }
-                        if (!hasWriteSecure) {
-                            Text(
-                                text = KriyaPauseManager.ADB_GRANT_CMD,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth(),
-                                onClick = {
-                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("ADB Command", KriyaPauseManager.ADB_GRANT_CMD))
-                                    Toast.makeText(context, "Copied ADB command", Toast.LENGTH_SHORT).show()
-                                }
-                            ) {
-                                Text("Copy ADB Command")
-                            }
-                        }
-                    }
-                }
-
-                PermissionRow(
-                    title = "Battery Optimization",
-                    subtitle = if (status.batteryUnrestricted) {
-                        "Unrestricted (recommended for background bubble)"
-                    } else {
-                        "Optimized — tap to set Unrestricted"
-                    },
-                    granted = status.batteryUnrestricted,
-                    grantedLabel = "Unrestricted",
-                    actionLabel = "Settings",
-                    onGrantClick = {
-                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    }
-                )
-
-                PermissionRow(
-                    title = "Modify System Settings",
-                    subtitle = "Brightness, rotation lock & screen timeout",
-                    granted = status.writeSettingsGranted,
-                    onGrantClick = { PhoneControlActions.openWriteSettings(context) }
-                )
-
-                PermissionRow(
-                    title = "Do Not Disturb Access",
-                    subtitle = "Toggle DND & Silent ringer mode",
-                    granted = status.dndAccessGranted,
-                    onGrantClick = { PhoneControlActions.openNotificationPolicySettings(context) }
-                )
-
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { showPhoneControlsDialog = true }
-                ) {
-                    Text("Phone Controls & Commands (Phase 5.1)")
-                }
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (!hasInternetPermission) Color(0xFFDCFCE7) else Color(0xFFFEE2E2)
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = if (!hasInternetPermission) "Fully offline (No INTERNET permission)" else "Warning: INTERNET permission detected",
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (!hasInternetPermission) Color(0xFF166534) else Color(0xFF991B1B)
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = { showPermissionsAuditDialog = true }
-                            ) { Text("Permissions Audit") }
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f),
-                                onClick = { requirePrivacyUnlock { showSafetyLogDialog = true } }
-                            ) { Text("Safety Log") }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Button(
-                        modifier = Modifier.weight(1f),
-                        enabled = status.overlayGranted,
-                        onClick = {
-                            SettingsStore.setBubbleHiddenUntilMs(context, 0L)
-                            val intent = Intent(context, BubbleService::class.java)
-                            ContextCompat.startForegroundService(context, intent)
-                            bubbleRunning = true
-                        }
-                    ) {
-                        Text(if (bubbleRunning) "Bubble Active" else "Start Bubble")
-                    }
-
-                    OutlinedButton(
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            context.stopService(Intent(context, BubbleService::class.java))
-                            bubbleRunning = false
-                        }
-                    ) {
-                        Text("Stop Bubble")
-                    }
-                }
-
-                // On-Device AI Model (Gemma-4-E2B-it)
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "On-Device AI Model (Gemma-4-E2B-it)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-
-                        val statusLabel = when (val st = modelStatus) {
-                            is ModelStatus.NotLoaded -> if (savedModelPath != null) {
-                                "Not loaded (file saved)"
-                            } else {
-                                "Not loaded"
-                            }
-                            is ModelStatus.Copying -> "Copying model… ${st.percent}%"
-                            is ModelStatus.Loading -> "Loading model into memory…"
-                            is ModelStatus.Ready -> "Ready (${st.backendName})"
-                            is ModelStatus.Error -> "Error: ${st.reason}"
-                        }
-
-                        Text(
-                            text = "Status: $statusLabel",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = when (modelStatus) {
-                                is ModelStatus.Ready -> Color(0xFF16A34A)
-                                is ModelStatus.Error -> Color(0xFFDC2626)
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-
-                        when (val st = modelStatus) {
-                            is ModelStatus.Copying -> {
-                                LinearProgressIndicator(
-                                    progress = { st.percent / 100f },
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            is ModelStatus.Loading -> {
-                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                            }
-                            else -> Unit
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                modifier = Modifier.weight(1f),
-                                enabled = modelStatus !is ModelStatus.Copying && modelStatus !is ModelStatus.Loading,
-                                onClick = { modelPickerLauncher.launch(arrayOf("*/*")) }
-                            ) {
-                                Text("Load model")
-                            }
-
-                            if (savedModelPath != null && modelStatus !is ModelStatus.Ready) {
-                                OutlinedButton(
-                                    modifier = Modifier.weight(1f),
-                                    enabled = modelStatus !is ModelStatus.Copying && modelStatus !is ModelStatus.Loading,
-                                    onClick = {
-                                        coroutineScope.launch {
-                                            LlmManager.loadModel(context)
-                                        }
-                                    }
-                                ) {
-                                    Text("Warm up")
-                                }
-                            } else if (modelStatus is ModelStatus.Ready) {
-                                OutlinedButton(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        coroutineScope.launch {
-                                            LlmManager.release()
-                                        }
-                                    }
-                                ) {
-                                    Text("Unload")
-                                }
-                            }
-                        }
-
-                        if (savedModelPath != null || modelStatus is ModelStatus.Ready) {
-                            OutlinedButton(
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !isTestingModel &&
-                                    modelStatus !is ModelStatus.Copying &&
-                                    modelStatus !is ModelStatus.Loading,
-                                onClick = {
-                                    isTestingModel = true
-                                    modelTestResult = "Running \"Reply with OK\"..."
-                                    coroutineScope.launch {
-                                        val res = LlmManager.testModel(context)
-                                        modelTestResult = res.fold(
-                                            onSuccess = { it },
-                                            onFailure = { "Test failed: ${it.localizedMessage}" }
-                                        )
-                                        isTestingModel = false
-                                    }
-                                }
-                            ) {
-                                Text(if (isTestingModel) "Testing model…" else "Test model")
-                            }
-                        }
-
-                        modelTestResult?.let { resultText ->
-                            Text(
-                                text = resultText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = { showSkillsDialog = true }
-                        ) {
-                            Text("Saved Skills (${savedSkills.size})")
-                        }
-                    }
-                }
-
-                Text(
-                    text = "Quick Command Test",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                OutlinedTextField(
-                    value = commandInput,
-                    onValueChange = { commandInput = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("e.g. set alarm 6am, call amma, WhatsApp Ravi hi") },
-                    singleLine = true
-                )
-
-                Button(
-                    onClick = {
-                        val parsed = com.pavan.kriya.parser.CommandParser.parse(commandInput)
-                        if (parsed is com.pavan.kriya.parser.ParsedCommand.Unknown) {
-                            commandFeedback = if (commandInput.contains(";")) {
-                                "Use the floating bubble to run multi-step agent scripts."
-                            } else if (!LlmManager.isReady()) {
-                                "Load the AI model first"
-                            } else {
-                                "Use the floating bubble to run AI screen tasks."
-                            }
-                            return@Button
-                        }
-                        if (parsed is com.pavan.kriya.parser.ParsedCommand.SendSms && !status.smsGranted) {
-                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
-                        }
-                        when (val outcome = actionExecutor.handleCommand(commandInput)) {
+            },
+            label = "main_tab_transition"
+        ) { targetTab ->
+        when (targetTab) {
+            0 -> {
+                val runHomeCommand: (String) -> Unit = { rawCmd ->
+                    val cmd = rawCmd.trim()
+                    if (cmd.isNotEmpty()) {
+                        when (val outcome = actionExecutor.handleCommand(cmd)) {
                             is ExecutionOutcome.Executed -> {
-                                commandFeedback = when (val res = outcome.result) {
-                                    is ActionResult.Success -> res.message
-                                    is ActionResult.Failure -> res.reason
+                                when (val res = outcome.result) {
+                                    is ActionResult.Success -> {
+                                        commandFeedback = res.message
+                                        commandInput = ""
+                                        if (!UiPrefs.isFirstSuccessDone(context)) {
+                                            UiPrefs.setFirstSuccessDone(context, true)
+                                            showConfetti = true
+                                        }
+                                    }
+                                    is ActionResult.Failure -> {
+                                        val runIntent = Intent(context, BubbleService::class.java).apply {
+                                            action = BubbleService.ACTION_RUN_TASK
+                                            putExtra(BubbleService.EXTRA_TASK_TEXT, cmd)
+                                        }
+                                        ContextCompat.startForegroundService(context, runIntent)
+                                        commandFeedback = "Running \"$cmd\"..."
+                                        commandInput = ""
+                                    }
                                 }
                             }
-                            is ExecutionOutcome.NeedsConfirmation -> {
-                                pendingConfirmation = outcome.pending
-                            }
-                            is ExecutionOutcome.NeedsSimChoice -> {
-                                pendingSimChoice = outcome.summary to outcome.options
-                            }
-                            is ExecutionOutcome.NeedsChoice -> {
-                                pendingChoice = outcome.summary to outcome.options
-                            }
+                            is ExecutionOutcome.NeedsConfirmation -> pendingConfirmation = outcome.pending
+                            is ExecutionOutcome.NeedsSimChoice -> pendingSimChoice = outcome.summary to outcome.options
+                            is ExecutionOutcome.NeedsChoice -> pendingChoice = outcome.summary to outcome.options
                             is ExecutionOutcome.AsyncTask -> {
                                 commandFeedback = outcome.initialMessage
                                 coroutineScope.launch {
@@ -1706,21 +1473,54 @@ fun KriyaSetupScreen() {
                                 }
                             }
                         }
+                    }
+                }
+
+                val homeOrbState = when {
+                    kriyaPauseState == KriyaAccessibilityState.PAUSED -> OrbState.PAUSED
+                    commandFeedback?.contains("failed", ignoreCase = true) == true -> OrbState.ERROR
+                    showConfetti -> OrbState.SUCCESS
+                    else -> OrbState.IDLE
+                }
+
+                HomeScreen(
+                    strings = strings,
+                    userName = userName,
+                    uiLang = uiLanguage,
+                    statusLabel = if (kriyaPauseState == KriyaAccessibilityState.PAUSED) "Paused" else overallStatus,
+                    orbState = homeOrbState,
+                    isOrbActive = isAppForeground && isScreenOn,
+                    reduceAnimations = reduceAnimations,
+                    commandInput = commandInput,
+                    onCommandInputChange = { commandInput = it },
+                    onSendCommand = { runHomeCommand(commandInput) },
+                    onMicClick = {
+                        if (Settings.canDrawOverlays(context)) {
+                            val i = Intent(context, BubbleService::class.java).apply {
+                                action = BubbleService.ACTION_OPEN_COMMAND_BOX
+                            }
+                            ContextCompat.startForegroundService(context, i)
+                        } else {
+                            showSetupStatusDialog = true
+                        }
                     },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Run Command")
-                }
-
-                commandFeedback?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                    onQuickChipClick = { chipCmd ->
+                        if (chipCmd == "__NAV_ROUTINES__") {
+                            selectedTab = 1
+                        } else {
+                            commandInput = chipCmd
+                            runHomeCommand(chipCmd)
+                        }
+                    },
+                    onOpenSetup = { showSetupStatusDialog = true },
+                    recentTasks = historyItems,
+                    onRunRecent = { item -> runHomeCommand(item.taskText) },
+                    feedbackText = commandFeedback,
+                    showConfetti = showConfetti,
+                    onConfettiFinished = { showConfetti = false },
+                    modifier = Modifier.padding(innerPadding)
+                )
             }
-
             1 -> Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1729,92 +1529,58 @@ fun KriyaSetupScreen() {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Task History (Last ${historyItems.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                if (historyItems.isEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "No tasks run yet.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "${strings.routinesTitle} (${routines.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    TextButton(onClick = { requirePrivacyUnlock { showHistoryDialog = true } }) {
+                        Text(strings.historyTitle)
+                    }
+                }
+                if (routines.isEmpty()) {
+                    FriendlyEmptyState(
+                        message = strings.emptyRoutines,
+                        ctaLabel = "Go Home",
+                        reduceAnimations = reduceAnimations,
+                        onCtaClick = { selectedTab = 0 }
                     )
                 } else {
-                    historyItems.forEach { item ->
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = item.taskText,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                if (item.planScript.isNotBlank()) {
-                                    Text(
-                                        text = "Plan: ${item.planScript}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                    routines.forEach { routine ->
+                        val stepsList = routine.stepList()
+                        val schedStr = if (routine.scheduleHour != null && routine.scheduleMinute != null) {
+                            String.format(" â€¢ %02d:%02d", routine.scheduleHour, routine.scheduleMinute)
+                        } else ""
+                        SwipeableListItemCard(
+                            icon = Icons.Default.PlayArrow,
+                            title = "${routine.name}$schedStr",
+                            subtitle = "${stepsList.size} steps: ${stepsList.joinToString(" â†’ ")}",
+                            reduceAnimations = reduceAnimations,
+                            onClick = {
+                                val runIntent = Intent(context, BubbleService::class.java).apply {
+                                    action = BubbleService.ACTION_RUN_ROUTINE
+                                    putExtra(BubbleService.EXTRA_ROUTINE_NAME, routine.name)
                                 }
-                                Text(
-                                    text = "${item.outcome} • ${item.timeTakenMs}ms",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Button(
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            val runIntent = Intent(context, BubbleService::class.java).apply {
-                                                action = BubbleService.ACTION_RUN_TASK
-                                                putExtra(BubbleService.EXTRA_TASK_TEXT, item.taskText)
-                                            }
-                                            ContextCompat.startForegroundService(context, runIntent)
-                                            Toast.makeText(context, "Running \"${item.taskText}\"", Toast.LENGTH_SHORT).show()
-                                        }
-                                    ) {
-                                        Text("Run again")
-                                    }
-                                    if (item.planScript.isNotBlank() && item.planScript != "Phase 1") {
-                                        OutlinedButton(
-                                            modifier = Modifier.weight(1f),
-                                            onClick = {
-                                                coroutineScope.launch {
-                                                    skillRepo.saveFromSuccessfulTask(item.taskText, item.planScript)
-                                                    Toast.makeText(context, "Saved as skill", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        ) {
-                                            Text("Skill")
-                                        }
-                                    }
-                                    OutlinedButton(
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            coroutineScope.launch {
-                                                routineRepo.createOrUpdateRoutine(
-                                                    name = item.taskText.take(24),
-                                                    steps = listOf(item.taskText)
-                                                )
-                                                Toast.makeText(context, "Saved as routine", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    ) {
-                                        Text("Routine")
+                                ContextCompat.startForegroundService(context, runIntent)
+                                Toast.makeText(context, "Running \"${routine.name}\"", Toast.LENGTH_SHORT).show()
+                            },
+                            onLongPress = { editingRoutine = routine },
+                            onDelete = {
+                                coroutineScope.launch {
+                                    routineRepo.deleteRoutine(routine.id)
+                                    RoutineScheduler.cancel(context, routine.id, routine.name)
+                                    val res = snackbarHostState.showSnackbar("Deleted ${routine.name}", actionLabel = "Undo")
+                                    if (res == SnackbarResult.ActionPerformed) {
+                                        routineRepo.createOrUpdateRoutine(routine.name, stepsList)
                                     }
                                 }
                             }
-                        }
+                        )
                     }
                 }
             }
@@ -1828,62 +1594,38 @@ fun KriyaSetupScreen() {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Routines (${routines.size})",
+                    text = "${strings.skillsTitle} (${savedSkills.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
-
-                routines.forEach { routine ->
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = routine.name,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            val sched = if (routine.scheduleHour != null && routine.scheduleMinute != null) {
-                                " • Daily %02d:%02d".format(routine.scheduleHour, routine.scheduleMinute)
-                            } else {
-                                ""
+                if (savedSkills.isEmpty()) {
+                    FriendlyEmptyState(
+                        message = strings.emptySkills,
+                        ctaLabel = "Run a Task",
+                        reduceAnimations = reduceAnimations,
+                        onCtaClick = { selectedTab = 0 }
+                    )
+                } else {
+                    savedSkills.forEach { skill ->
+                        SwipeableListItemCard(
+                            icon = Icons.Default.Build,
+                            title = skill.pattern,
+                            subtitle = "${skill.appLabel}: ${skill.stepsScript}",
+                            reduceAnimations = reduceAnimations,
+                            onClick = {
+                                val runIntent = Intent(context, BubbleService::class.java).apply {
+                                    action = BubbleService.ACTION_RUN_TASK
+                                    putExtra(BubbleService.EXTRA_TASK_TEXT, skill.pattern)
+                                }
+                                ContextCompat.startForegroundService(context, runIntent)
+                            },
+                            onDelete = {
+                                coroutineScope.launch {
+                                    skillRepo.deleteSkill(skill.id)
+                                    snackbarHostState.showSnackbar("Deleted skill ${skill.pattern}")
+                                }
                             }
-                            Text(
-                                text = "${routine.stepList().size} step(s)$sched: ${routine.stepList().joinToString(" → ")}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Button(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        val runIntent = Intent(context, BubbleService::class.java).apply {
-                                            action = BubbleService.ACTION_RUN_ROUTINE
-                                            putExtra(BubbleService.EXTRA_ROUTINE_NAME, routine.name)
-                                        }
-                                        ContextCompat.startForegroundService(context, runIntent)
-                                        Toast.makeText(context, "Starting ${routine.name}", Toast.LENGTH_SHORT).show()
-                                    }
-                                ) { Text("Run now") }
-                                OutlinedButton(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { editingRoutine = routine }
-                                ) { Text("Edit") }
-                                TextButton(onClick = {
-                                    coroutineScope.launch {
-                                        RoutineScheduler.cancel(context, routine.id, routine.name)
-                                        routineRepo.deleteRoutine(routine.id)
-                                    }
-                                }) { Text("Delete", color = Color(0xFFDC2626)) }
-                            }
-                        }
+                        )
                     }
                 }
             }
@@ -1920,7 +1662,7 @@ fun KriyaSetupScreen() {
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("Add Favorite (e.g. my playlist → Chill Mix)", style = MaterialTheme.typography.titleSmall)
+                            Text("Add Favorite (e.g. my playlist â†’ Chill Mix)", style = MaterialTheme.typography.titleSmall)
                             OutlinedTextField(
                                 value = newKey,
                                 onValueChange = { newKey = it },
@@ -1982,7 +1724,7 @@ fun KriyaSetupScreen() {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("${alias.nickname} → ${alias.contactName}", fontWeight = FontWeight.SemiBold)
+                                    Text("${alias.nickname} â†’ ${alias.contactName}", fontWeight = FontWeight.SemiBold)
                                     if (alias.phoneNumber.isNotBlank()) {
                                         Text(alias.phoneNumber, style = MaterialTheme.typography.bodySmall)
                                     }
@@ -2064,10 +1806,73 @@ fun KriyaSetupScreen() {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Settings",
+                    text = strings.settingsTitle,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Appearance & UI (Phase 6)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        OutlinedTextField(
+                            value = userName,
+                            onValueChange = {
+                                userName = it
+                                UiPrefs.setUserName(context, it)
+                            },
+                            label = { Text("Your name (for greeting)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("AMOLED Dark Theme", style = MaterialTheme.typography.bodyMedium)
+                            Switch(checked = darkTheme, onCheckedChange = onDarkThemeChange)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Reduce animations", style = MaterialTheme.typography.bodyMedium)
+                            Switch(
+                                checked = reduceAnimations,
+                                onCheckedChange = {
+                                    reduceAnimations = it
+                                    UiPrefs.setReduceAnimations(context, it)
+                                }
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("en" to "English UI", "te" to "à°¤à±†à°²à±à°—à± UI").forEach { (code, label) ->
+                                if (uiLanguage == code) {
+                                    Button(modifier = Modifier.weight(1f), onClick = {}) { Text(label) }
+                                } else {
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            uiLanguage = code
+                                            UiPrefs.setUiLanguage(context, code)
+                                        }
+                                    ) { Text(label) }
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { onboardingDone = false }
+                        ) { Text("Replay Onboarding Wizard") }
+                    }
+                }
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -2400,7 +2205,7 @@ fun KriyaSetupScreen() {
                         }
 
                         Text(
-                            text = "Banking/UPI/payment apps and 4–8 digit OTP codes are always excluded.",
+                            text = "Banking/UPI/payment apps and 4â€“8 digit OTP codes are always excluded.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2709,6 +2514,7 @@ fun KriyaSetupScreen() {
                     Text("View crash logs (${crashLogs.size})")
                 }
             }
+        }
         }
     }
 }

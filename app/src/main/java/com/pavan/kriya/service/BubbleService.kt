@@ -576,12 +576,18 @@ class BubbleService : Service() {
     private fun showBubble() {
         val sizePx = dp(56)
         val container = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    Color.parseColor("#4F46E5"),
+                    Color.parseColor("#8B5CF6"),
+                    Color.parseColor("#22D3EE")
+                )
+            ).apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#4F46E5"))
-                setStroke(dp(2), Color.WHITE)
+                setStroke(dp(2), Color.parseColor("#CCFFFFFF"))
             }
-            elevation = dp(6).toFloat()
+            elevation = dp(8).toFloat()
         }
 
         val icon = ImageView(this).apply {
@@ -637,18 +643,7 @@ class BubbleService : Service() {
                         delay(600L)
                         if (!moved) {
                             longPressed = true
-                            SettingsStore.setBubbleHiddenUntilMs(
-                                this@BubbleService,
-                                System.currentTimeMillis() + 3_600_000L
-                            )
-                            removePanel()
-                            bubbleView?.let { runCatching { windowManager.removeView(it) } }
-                            bubbleView = null
-                            Toast.makeText(
-                                applicationContext,
-                                "Kriya bubble hidden for 1 hour",
-                                Toast.LENGTH_LONG
-                            ).show()
+                            showBubbleQuickMenu(params.x, params.y)
                         }
                     }
                     true
@@ -699,6 +694,73 @@ class BubbleService : Service() {
         bubbleParams = params
         windowManager.addView(container, params)
         scheduleIdleFade()
+    }
+
+    private fun showBubbleQuickMenu(anchorX: Int, anchorY: Int) {
+        val menu = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#EE0B0E17"))
+                setStroke(dp(1), Color.parseColor("#884F46E5"))
+            }
+            elevation = dp(8).toFloat()
+        }
+
+        fun dismissMenu() {
+            runCatching { windowManager.removeView(menu) }
+        }
+
+        fun addAction(label: String, colorHex: String, onClick: () -> Unit) {
+            val btn = Button(this).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setBackgroundColor(Color.parseColor(colorHex))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    dismissMenu()
+                    onClick()
+                }
+            }
+            menu.addView(btn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(4)
+            })
+        }
+
+        addAction("Mic", "#4F46E5") { triggerVoiceFromMediaButton() }
+        addAction("Type", "#8B5CF6") { showCommandPanel() }
+        val isPaused = SettingsStore.isKriyaPaused(this)
+        addAction(if (isPaused) "Resume" else "Pause", "#0891B2") {
+            if (isPaused) KriyaPauseManager.resume(this) else KriyaPauseManager.pause(this)
+            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
+        }
+        addAction("Hide", "#475569") {
+            SettingsStore.setBubbleHiddenUntilMs(this, System.currentTimeMillis() + 3_600_000L)
+            removePanel()
+            bubbleView?.let { runCatching { windowManager.removeView(it) } }
+            bubbleView = null
+            Toast.makeText(applicationContext, "Kriya bubble hidden for 1 hour", Toast.LENGTH_LONG).show()
+        }
+
+        val menuParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = (anchorY + dp(62)).coerceAtLeast(dp(48))
+        }
+        windowManager.addView(menu, menuParams)
+        serviceScope.launch {
+            delay(5_000L)
+            dismissMenu()
+        }
     }
 
     private fun toggleCommandPanel() {
@@ -1402,14 +1464,14 @@ class BubbleService : Service() {
 
         val overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#E60F172A"))
-                setStroke(dp(1), Color.parseColor("#14B8A6"))
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#E60B0E17"))
+                setStroke(dp(1), Color.parseColor("#884F46E5"))
             }
-            elevation = dp(8).toFloat()
+            elevation = dp(10).toFloat()
         }
 
         val topRow = LinearLayout(this).apply {
@@ -1418,21 +1480,29 @@ class BubbleService : Service() {
         }
 
         val stepText = TextView(this).apply {
-            text = "Agent: Starting \"$task\"..."
+            text = "Starting \"$task\"…"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
+        val collapseBtn = Button(this).apply {
+            text = "▾"
+            setTextColor(Color.parseColor("#22D3EE"))
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+
         val stopBtn = Button(this).apply {
             text = "Stop"
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#DC2626"))
+            setBackgroundColor(Color.parseColor("#EF4444"))
             setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener { stopAgentLoop() }
         }
 
         topRow.addView(stepText)
+        topRow.addView(collapseBtn)
         topRow.addView(stopBtn)
         overlay.addView(topRow)
 
@@ -1711,6 +1781,10 @@ class BubbleService : Service() {
                 )
                 val toastLength = if (result is AgentLoopResult.Failed) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
                 Toast.makeText(applicationContext, finalMsg, toastLength).show()
+                stepText.text = finalMsg
+                delay(1500L)
+                overlay.animate().alpha(0f).setDuration(300L).start()
+                delay(300L)
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (t: Throwable) {
