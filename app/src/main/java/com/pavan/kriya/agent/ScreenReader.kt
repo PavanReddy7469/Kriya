@@ -15,7 +15,8 @@ data class ScreenNode(
     val editable: Boolean,
     val scrollable: Boolean,
     val bounds: Rect,
-    val nodeInfo: AccessibilityNodeInfo
+    val nodeInfo: AccessibilityNodeInfo,
+    val isPassword: Boolean = false
 ) {
     fun primaryLabel(): String = text.ifBlank { contentDescription }
 }
@@ -23,7 +24,8 @@ data class ScreenNode(
 data class ScreenSnapshot(
     val packageName: String,
     val summary: String,
-    val nodes: List<ScreenNode>
+    val nodes: List<ScreenNode>,
+    val hasPasswordField: Boolean = false
 )
 
 /**
@@ -58,6 +60,13 @@ object ScreenReader {
         val screenHeight = dm?.heightPixels ?: Int.MAX_VALUE
 
         val pkg = root.packageName?.toString().orEmpty()
+        if (service != null && com.pavan.kriya.safety.SafetyGuardrails.isBlockedApp(service, pkg)) {
+            return ScreenSnapshot(
+                packageName = pkg,
+                summary = "(blocked app)",
+                nodes = emptyList()
+            )
+        }
         Log.d(TAG, "ScreenReader chosen package: $pkg (preferred=$preferredPackage)")
         val rawCounter = intArrayOf(0)
         val collected = mutableListOf<ScreenNode>()
@@ -96,7 +105,8 @@ object ScreenReader {
         return ScreenSnapshot(
             packageName = pkg,
             summary = sb.toString().trimEnd(),
-            nodes = includedNodes
+            nodes = includedNodes,
+            hasPasswordField = includedNodes.any { it.isPassword }
         )
     }
 
@@ -238,7 +248,8 @@ object ScreenReader {
                             editable = editable,
                             scrollable = scrollable,
                             bounds = bounds,
-                            nodeInfo = node
+                            nodeInfo = node,
+                            isPassword = node.isPassword
                         )
                     )
                 }

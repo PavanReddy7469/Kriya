@@ -91,6 +91,11 @@ class VoiceFeedback(private val context: Context) {
         }
     }
 
+    fun stop() {
+        isCurrentlySpeaking = false
+        runCatching { tts?.stop() }
+    }
+
     fun shutdown() {
         isCurrentlySpeaking = false
         runCatching {

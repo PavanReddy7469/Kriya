@@ -1,8 +1,13 @@
-# Kriya — Offline Personal Phone Agent (Phase 1)
+# Kriya — Offline Personal Phone Agent (v1.0.0)
 
 Kriya is a free, 100% offline personal phone agent built with **Kotlin** and **Jetpack Compose** for Android (tested for Moto G45 5G, Android 14/15, 8 GB RAM).
 
-No paid APIs, no cloud backend, and no internet permission required.
+No paid APIs, no cloud backend, and **no `INTERNET` permission**.
+
+## Requirements
+- Android 8.0+ (API 26+; Android 13+ recommended for on-device speech recognition)
+- `arm64-v8a` device (e.g. Moto G45 5G) with ~3–4 GB free storage if using the Gemma `.litertlm` model
+- Wired/USB or Bluetooth headset for voice commands (the built-in mic is never used)
 
 ## Phase 1 Features
 - **Setup Screen (`MainActivity`)**: Grant and monitor status of Contacts, Phone/SMS, Notifications, Display Over Other Apps, and Accessibility Service, plus start/stop the floating bubble and test commands.
@@ -114,6 +119,24 @@ Ensure `ANDROID_HOME` is set (or `local.properties` points `sdk.dir` to your And
 
 # Install on connected Moto G45 5G
 .\gradlew.bat installDebug
+# Build signed release APK (arm64-v8a)
+.\gradlew.bat assembleRelease
 ```
 
-The debug APK will be generated at `app\build\outputs\apk\debug\app-debug.apk`.
+The debug APK will be generated at `app\build\outputs\apk\debug\app-debug.apk` and the signed release APK at `app\build\outputs\apk\release\app-release.apk`.
+
+## Privacy Statement
+- **100% Offline**: `AndroidManifest.xml` has no `INTERNET` permission. All parsing, accessibility control, speech recognition, TTS, Vosk wake-word detection, and LiteRT-LM inference run on-device.
+- **Messages & Safety**: Incoming message notifications are stored only in RAM (max 20, cleared on service restart/clear command), never written to disk or logs. Banking/UPI/payment apps and 4–8 digit OTP codes are always excluded.
+- **Privacy Lock**: Memory, History, Settings, Skills, and Safety Log screens use `FLAG_SECURE` and optional `BiometricPrompt` lock.
+
+## Troubleshooting
+- **"Load the AI model first"**: Download a `Gemma-4-E2B-it` `.litertlm` model to `Downloads` and tap **Load model** on the Setup tab.
+- **Voice says "Plug in earphones for voice"**: Connect a wired/USB or Bluetooth headset; Kriya never uses the phone's built-in mic.
+- **Telugu offline speech missing**: Download the `te-IN` offline pack in Android **Settings → System → Languages → On-device speech recognition**; Kriya falls back to `en-IN` automatically if missing.
+- **Wi-Fi / Bluetooth / Hotspot toggle fails**: Ensure **Kriya Accessibility Service** is enabled in Android Accessibility Settings.
+
+## Limitations
+- UI automation relies on visible Accessibility labels and can vary across OEM Settings screens or app updates.
+- On-device LLM planning can take 5–30 seconds on CPU/GPU depending on device thermals.
+- Backup JSON exports skills, memory, routines, aliases, settings, and blocklist, **excluding** messages, safety logs, and the `.litertlm` model file.

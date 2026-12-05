@@ -1,6 +1,7 @@
 package com.pavan.kriya.agent
 
 import android.util.Log
+import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.service.KriyaAccessibilityService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +55,7 @@ class AgentLoop(
         var lastAction: AgentAction? = null
         var lastScreenSummary: String? = null
         var repeatNoChangeCount = 0
+        var sameScreenCount = 0
         var pendingAutoEnterAfterSearchType = false
         var recoveryCount = 0
 
@@ -90,6 +92,35 @@ class AgentLoop(
                         captureTargetScreen()
                     } finally {
                         onAfterScreenRead?.invoke()
+                    }
+                    val svcCtx = serviceProvider()
+                    val isBlocked = if (svcCtx != null) {
+                        SafetyGuardrails.isBlockedApp(svcCtx, snapshot.packageName)
+                    } else {
+                        SafetyGuardrails.isBlockedByEntries(SafetyGuardrails.DEFAULT_BLOCKED_KEYWORDS, snapshot.packageName)
+                    }
+                    if (isBlocked) {
+                        val msg = "That app is blocked for safety."
+                        onStatusUpdate(msg)
+                        logTaskSummary(step - 1, taskStartMs, "blocked_app")
+                        return AgentLoopResult.Failed(msg, step - 1)
+                    }
+                    if (SafetyGuardrails.isSensitiveScreen(svcCtx, snapshot)) {
+                        val msg = "I stopped because this screen looks sensitive"
+                        onStatusUpdate(msg)
+                        logTaskSummary(step - 1, taskStartMs, "sensitive_screen")
+                        return AgentLoopResult.Failed(msg, step - 1)
+                    }
+                    if (snapshot.summary.isNotEmpty() && snapshot.summary == lastScreenSummary) {
+                        sameScreenCount++
+                        if (sameScreenCount >= 3) {
+                            val msg = "Stopped: same screen repeated 3 times"
+                            onStatusUpdate(msg)
+                            logTaskSummary(step - 1, taskStartMs, "same_screen_3x")
+                            return AgentLoopResult.Failed(msg, step - 1)
+                        }
+                    } else {
+                        sameScreenCount = 1
                     }
                     action = coroutineScope {
                         val timerJob = launch {
@@ -504,7 +535,7 @@ class AgentLoop(
         private const val AUTO_OPEN_APP_WAIT_MS = 1_500L
         private const val SMART_TYPE_WAIT_MS = 800L
         private const val MAX_RETRIES = 2
-        private const val MAX_RECOVERIES = 5
+        private const val MAX_RECOVERIES = 3
         private const val RETRY_DELAY_MS = 700L
         private const val MAX_AD_SCROLL_ATTEMPTS = 3
         private const val AD_SCROLL_WAIT_MS = 800L

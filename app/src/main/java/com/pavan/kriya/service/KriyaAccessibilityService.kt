@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -44,6 +45,14 @@ class KriyaAccessibilityService : AccessibilityService() {
 
     private val recordedTeachSteps = mutableListOf<String>()
     private var lastTeachAppPkg: String? = null
+
+    @Volatile
+    private var volUpDown = false
+
+    @Volatile
+    private var volDownDown = false
+
+    var onVolumeKillSwitch: (() -> Unit)? = null
 
     private val sendTimeoutRunnable = Runnable {
         if (pendingSend) {
@@ -246,7 +255,31 @@ class KriyaAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        event ?: return super.onKeyEvent(event)
+        val pressed = event.action == KeyEvent.ACTION_DOWN
+        val released = event.action == KeyEvent.ACTION_UP
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> {
+                if (pressed) volUpDown = true else if (released) volUpDown = false
+            }
+            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                if (pressed) volDownDown = true else if (released) volDownDown = false
+            }
+        }
+        if (pressed && volUpDown && volDownDown) {
+            Log.w(TAG, "Volume Up + Volume Down kill switch triggered!")
+            onVolumeKillSwitch?.invoke()
+            return true
+        }
+        return super.onKeyEvent(event)
+    }
+
     fun typeText(node: AccessibilityNodeInfo, text: String): Boolean {
+        if (node.isPassword) {
+            Log.w(TAG, "Refused to type into a password field")
+            return false
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }

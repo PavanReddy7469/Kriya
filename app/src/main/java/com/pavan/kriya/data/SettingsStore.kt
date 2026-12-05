@@ -28,6 +28,11 @@ object SettingsStore {
     private const val KEY_SPOKEN_REPLY_LANGUAGE = "spoken_reply_language"
     private const val KEY_READ_MESSAGES_HEADSET_ONLY = "read_messages_headset_only"
     private const val KEY_MSG_APP_PREFIX = "msg_app_enabled_"
+    private const val KEY_CUSTOM_BLOCKED_APPS = "custom_blocked_apps"
+    private const val KEY_REMOVED_DEFAULT_BLOCKS = "removed_default_blocks"
+    private const val KEY_MAX_MSGS_PER_HOUR = "max_msgs_per_hour"
+    private const val KEY_MAX_CALLS_PER_HOUR = "max_calls_per_hour"
+    private const val KEY_PRIVACY_LOCK_ENABLED = "privacy_lock_enabled"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -160,5 +165,53 @@ object SettingsStore {
 
     fun setMessageAppEnabled(context: Context, appLabel: String, enabled: Boolean) {
         prefs(context).edit().putBoolean("$KEY_MSG_APP_PREFIX${appLabel.lowercase()}", enabled).apply()
+    }
+
+    fun getCustomBlockedApps(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_CUSTOM_BLOCKED_APPS, emptySet())?.toSet() ?: emptySet()
+
+    fun addBlockedApp(context: Context, entry: String) {
+        val clean = entry.trim().lowercase()
+        if (clean.isEmpty()) return
+        val updated = getCustomBlockedApps(context).toMutableSet().apply { add(clean) }
+        val removed = getRemovedDefaultBlocks(context).toMutableSet().apply { remove(clean) }
+        prefs(context).edit()
+            .putStringSet(KEY_CUSTOM_BLOCKED_APPS, updated)
+            .putStringSet(KEY_REMOVED_DEFAULT_BLOCKS, removed)
+            .apply()
+    }
+
+    fun removeBlockedApp(context: Context, entry: String) {
+        val clean = entry.trim().lowercase()
+        val updated = getCustomBlockedApps(context).toMutableSet().apply { remove(clean) }
+        val removed = getRemovedDefaultBlocks(context).toMutableSet().apply { add(clean) }
+        prefs(context).edit()
+            .putStringSet(KEY_CUSTOM_BLOCKED_APPS, updated)
+            .putStringSet(KEY_REMOVED_DEFAULT_BLOCKS, removed)
+            .apply()
+    }
+
+    fun getRemovedDefaultBlocks(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_REMOVED_DEFAULT_BLOCKS, emptySet())?.toSet() ?: emptySet()
+
+    fun getMaxMessagesPerHour(context: Context): Int =
+        prefs(context).getInt(KEY_MAX_MSGS_PER_HOUR, 5)
+
+    fun setMaxMessagesPerHour(context: Context, max: Int) {
+        prefs(context).edit().putInt(KEY_MAX_MSGS_PER_HOUR, max.coerceIn(1, 50)).apply()
+    }
+
+    fun getMaxCallsPerHour(context: Context): Int =
+        prefs(context).getInt(KEY_MAX_CALLS_PER_HOUR, 3)
+
+    fun setMaxCallsPerHour(context: Context, max: Int) {
+        prefs(context).edit().putInt(KEY_MAX_CALLS_PER_HOUR, max.coerceIn(1, 30)).apply()
+    }
+
+    fun isPrivacyLockEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PRIVACY_LOCK_ENABLED, false)
+
+    fun setPrivacyLockEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PRIVACY_LOCK_ENABLED, enabled).apply()
     }
 }

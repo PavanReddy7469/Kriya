@@ -9,11 +9,14 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.telephony.SubscriptionManager
+import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -81,27 +84,36 @@ import com.pavan.kriya.actions.PhoneControlActions
 import com.pavan.kriya.actions.SimChoice
 import com.pavan.kriya.agent.LlmManager
 import com.pavan.kriya.agent.ModelStatus
+import com.pavan.kriya.data.BackupRestoreManager
+import com.pavan.kriya.data.CheckStatus
 import com.pavan.kriya.data.CrashLogger
+import com.pavan.kriya.data.DryRunCaseResult
+import com.pavan.kriya.data.FixAction
 import com.pavan.kriya.data.MemoryRepository
 import com.pavan.kriya.data.MemoryTeachResult
 import com.pavan.kriya.data.PermissionHelper
 import com.pavan.kriya.data.RoutineEntity
 import com.pavan.kriya.data.RoutineRepository
+import com.pavan.kriya.data.SafetyLogRepository
+import com.pavan.kriya.data.SelfTestCheck
+import com.pavan.kriya.data.SelfTestRunner
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.messages.MessageMemoryStore
 import com.pavan.kriya.parser.TeluguNormalizer
+import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.service.BubbleService
 import com.pavan.kriya.service.RoutineScheduler
 import com.pavan.kriya.ui.theme.KriyaTheme
 import com.pavan.kriya.voice.HeadsetAudioHelper
+import com.pavan.kriya.voice.HeadsetSource
 import com.pavan.kriya.voice.WakeWordService
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         TeluguNormalizer.init(applicationContext)
@@ -144,6 +156,10 @@ fun KriyaSetupScreen() {
     var msgWhatsAppBiz by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "WhatsApp Business")) }
     var msgTelegram by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "Telegram")) }
     var msgSms by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "Messages")) }
+    var privacyLockEnabled by remember { mutableStateOf(SettingsStore.isPrivacyLockEnabled(context)) }
+    var privacyUnlocked by remember { mutableStateOf(!SettingsStore.isPrivacyLockEnabled(context)) }
+    var maxMsgsPerHour by remember { mutableIntStateOf(SettingsStore.getMaxMessagesPerHour(context)) }
+    var maxCallsPerHour by remember { mutableIntStateOf(SettingsStore.getMaxCallsPerHour(context)) }
     var wakeWordEnabled by remember { mutableStateOf(SettingsStore.isWakeWordEnabled(context)) }
     var wakeWordOverBt by remember { mutableStateOf(SettingsStore.isWakeWordOverBluetooth(context)) }
     var listenHeadsetOnly by remember { mutableStateOf(SettingsStore.isListenHeadsetOnly(context)) }
@@ -170,10 +186,113 @@ fun KriyaSetupScreen() {
     var showSkillsDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
     var showPhoneControlsDialog by remember { mutableStateOf(false) }
+    var showSafetyLogDialog by remember { mutableStateOf(false) }
+    var showBlocklistDialog by remember { mutableStateOf(false) }
+    var showPermissionsAuditDialog by remember { mutableStateOf(false) }
+    var showWizardDialog by remember { mutableStateOf(false) }
+    var showSelfTestDialog by remember { mutableStateOf(false) }
+    var showDryRunDialog by remember { mutableStateOf(false) }
+    var selfTestChecks by remember { mutableStateOf<List<SelfTestCheck>>(emptyList()) }
+    var isRunningSelfTest by remember { mutableStateOf(false) }
+    var dryRunResults by remember { mutableStateOf<List<DryRunCaseResult>>(emptyList()) }
+    var backupStatusMsg by remember { mutableStateOf<String?>(null) }
     var crashLogs by remember { mutableStateOf(CrashLogger.getRecentCrashes(context)) }
+
+    val overallStatus = SelfTestRunner.computeOverallStatus(context)
+    val coroutineScope = rememberCoroutineScope()
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val res = BackupRestoreManager.exportToUri(context, uri)
+                backupStatusMsg = res.getOrElse { "Export failed: ${it.localizedMessage}" }
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val res = BackupRestoreManager.importFromUri(context, uri)
+                backupStatusMsg = res.getOrElse { "Import failed: ${it.localizedMessage}" }
+            }
+        }
+    }
 
     val skillRepo = remember { SkillRepository(context.applicationContext) }
     val savedSkills by skillRepo.observeAll().collectAsState(initial = emptyList())
+    val safetyLogRepo = remember { SafetyLogRepository(context.applicationContext) }
+    val safetyLogs by safetyLogRepo.observeAll().collectAsState(initial = emptyList())
+
+    val hasInternetPermission = remember {
+        runCatching {
+            val info = context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_PERMISSIONS
+            )
+            info.requestedPermissions?.any { it == Manifest.permission.INTERNET } == true
+        }.getOrDefault(false)
+    }
+
+    fun requirePrivacyUnlock(onUnlocked: () -> Unit) {
+        if (!privacyLockEnabled || privacyUnlocked) {
+            onUnlocked()
+            return
+        }
+        val activity = context as? FragmentActivity
+        if (activity == null) {
+            onUnlocked()
+            return
+        }
+        val bm = BiometricManager.from(context)
+        val canAuth = bm.canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        )
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            privacyUnlocked = true
+            onUnlocked()
+            return
+        }
+        val prompt = BiometricPrompt(
+            activity,
+            ContextCompat.getMainExecutor(context),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    privacyUnlocked = true
+                    onUnlocked()
+                }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    Toast.makeText(context, "Unlock cancelled: $errString", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock Kriya")
+            .setSubtitle("Authenticate to view private screens")
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+            .build()
+        prompt.authenticate(info)
+    }
+
+    LaunchedEffect(selectedTab, showSafetyLogDialog, showSkillsDialog) {
+        val act = context as? android.app.Activity ?: return@LaunchedEffect
+        val sensitiveVisible = selectedTab in setOf(1, 3, 4) || showSafetyLogDialog || showSkillsDialog
+        if (sensitiveVisible) {
+            act.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
     val historyRepo = remember { TaskHistoryRepository(context.applicationContext) }
     val historyItems by historyRepo.observeRecent().collectAsState(initial = emptyList())
     val memoryRepo = remember { MemoryRepository(context.applicationContext) }
@@ -188,8 +307,6 @@ fun KriyaSetupScreen() {
     LaunchedEffect(Unit) {
         routineRepo.ensureStarterRoutines()
     }
-
-    val coroutineScope = rememberCoroutineScope()
 
     val modelPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -215,6 +332,33 @@ fun KriyaSetupScreen() {
         bluetoothGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
         activeAudioSourceLabel = HeadsetAudioHelper.getActiveSourceLabel(context)
+    }
+
+    fun handleFixAction(fix: FixAction) {
+        when (fix) {
+            FixAction.PERMISSIONS -> {
+                runtimePermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.READ_CONTACTS,
+                        Manifest.permission.CALL_PHONE,
+                        Manifest.permission.SEND_SMS,
+                        Manifest.permission.RECORD_AUDIO
+                    )
+                )
+            }
+            FixAction.ACCESSIBILITY -> context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            FixAction.NOTIFICATION_ACCESS -> context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            FixAction.BATTERY -> context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            FixAction.MODEL_LOAD -> {
+                showWizardDialog = false
+                showSelfTestDialog = false
+                selectedTab = 0
+                Toast.makeText(context, "Select your .litertlm model in the AI Model section", Toast.LENGTH_SHORT).show()
+            }
+            FixAction.SPEECH_SETTINGS -> context.startActivity(Intent(Settings.ACTION_LOCALE_SETTINGS))
+            FixAction.TTS_SETTINGS -> context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+            FixAction.NONE -> Unit
+        }
     }
 
     DisposableEffect(context) {
@@ -489,6 +633,309 @@ fun KriyaSetupScreen() {
         )
     }
 
+    if (showWizardDialog) {
+        val wizardSteps = listOf(
+            Triple("1. Core Permissions", status.allCoreGranted && status.recordAudioGranted, FixAction.PERMISSIONS),
+            Triple("2. Accessibility Service", status.accessibilityGranted, FixAction.ACCESSIBILITY),
+            Triple("3. Notification Access", status.notificationAccessGranted, FixAction.NOTIFICATION_ACCESS),
+            Triple("4. Battery Unrestricted", status.batteryUnrestricted, FixAction.BATTERY),
+            Triple("5. On-Device AI Model", !savedModelPath.isNullOrBlank(), FixAction.MODEL_LOAD),
+            Triple("6. Headset / BT Mic", HeadsetAudioHelper.getActiveSource(context) !is HeadsetSource.None, FixAction.NONE),
+            Triple("7. Telugu Speech Pack", true, FixAction.SPEECH_SETTINGS)
+        )
+        val completedCount = wizardSteps.count { it.second }
+        AlertDialog(
+            onDismissRequest = { showWizardDialog = false },
+            title = { Text("First-Run Wizard ($completedCount/${wizardSteps.size})") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LinearProgressIndicator(
+                        progress = { completedCount.toFloat() / wizardSteps.size.toFloat() },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    wizardSteps.forEach { (title, done, fix) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(title, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (done) "Ready" else "Needs setup",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (done) Color(0xFF16A34A) else Color(0xFFD97706)
+                                )
+                            }
+                            if (!done && fix != FixAction.NONE) {
+                                OutlinedButton(onClick = { handleFixAction(fix) }) {
+                                    Text("Fix")
+                                }
+                            } else if (fix == FixAction.SPEECH_SETTINGS) {
+                                TextButton(onClick = { handleFixAction(fix) }) { Text("Packs") }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWizardDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    if (showSelfTestDialog) {
+        AlertDialog(
+            onDismissRequest = { showSelfTestDialog = false },
+            title = { Text("Self-Test Diagnostics") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isRunningSelfTest,
+                        onClick = {
+                            isRunningSelfTest = true
+                            coroutineScope.launch {
+                                selfTestChecks = SelfTestRunner.runAllChecks(context)
+                                isRunningSelfTest = false
+                            }
+                        }
+                    ) {
+                        Text(if (isRunningSelfTest) "Running checks…" else "Run all checks")
+                    }
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        selfTestChecks.forEach { chk ->
+                            val badgeColor = when (chk.status) {
+                                CheckStatus.PASS -> Color(0xFF16A34A)
+                                CheckStatus.WARN -> Color(0xFFD97706)
+                                CheckStatus.FAIL -> Color(0xFFDC2626)
+                            }
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${chk.status.name}: ${chk.title}", color = badgeColor, fontWeight = FontWeight.SemiBold)
+                                        Text(chk.detail, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                    if (chk.fixAction != FixAction.NONE && chk.status != CheckStatus.PASS) {
+                                        TextButton(onClick = { handleFixAction(chk.fixAction) }) {
+                                            Text("Fix")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSelfTestDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showDryRunDialog) {
+        val passedCount = dryRunResults.count { it.passed }
+        AlertDialog(
+            onDismissRequest = { showDryRunDialog = false },
+            title = { Text("Dry-Run Parser Tests ($passedCount/${dryRunResults.size})") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    dryRunResults.forEach { r ->
+                        Text(
+                            text = "${if (r.passed) "PASS" else "FAIL"}: \"${r.input}\" -> ${r.actualLabel}",
+                            color = if (r.passed) Color(0xFF16A34A) else Color(0xFFDC2626),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDryRunDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showSafetyLogDialog) {
+        var filterTier by remember { mutableStateOf("ALL") }
+        val filtered = if (filterTier == "ALL") safetyLogs else safetyLogs.filter { it.riskTier == filterTier }
+        AlertDialog(
+            onDismissRequest = { showSafetyLogDialog = false },
+            title = { Text("Safety Log (${filtered.size})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("ALL", "LOW", "MEDIUM", "HIGH", "BLOCKED").forEach { tier ->
+                            if (filterTier == tier) {
+                                Button(onClick = { }) { Text(tier) }
+                            } else {
+                                OutlinedButton(onClick = { filterTier = tier }) { Text(tier) }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            coroutineScope.launch {
+                                val file = safetyLogRepo.exportToTextFile()
+                                Toast.makeText(context, "Exported: ${file.name}", Toast.LENGTH_LONG).show()
+                            }
+                        }) { Text("Export") }
+                        OutlinedButton(onClick = {
+                            coroutineScope.launch { safetyLogRepo.clearAll() }
+                        }) { Text("Clear log") }
+                    }
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (filtered.isEmpty()) {
+                            Text("No safety log entries.")
+                        } else {
+                            filtered.take(50).forEach { entry ->
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text("${entry.riskTier} • ${entry.appName} (${entry.stepsCount} steps)", fontWeight = FontWeight.SemiBold)
+                                        Text(entry.taskText, style = MaterialTheme.typography.bodySmall)
+                                        Text(entry.outcome, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSafetyLogDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showBlocklistDialog) {
+        var newBlockEntry by remember { mutableStateOf("") }
+        var blockEntries by remember { mutableStateOf(SafetyGuardrails.getEffectiveBlockedEntries(context)) }
+        AlertDialog(
+            onDismissRequest = { showBlocklistDialog = false },
+            title = { Text("Blocked Apps & Keywords") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newBlockEntry,
+                            onValueChange = { newBlockEntry = it },
+                            label = { Text("Package or keyword") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = {
+                            if (newBlockEntry.isNotBlank()) {
+                                SettingsStore.addBlockedApp(context, newBlockEntry)
+                                newBlockEntry = ""
+                                blockEntries = SafetyGuardrails.getEffectiveBlockedEntries(context)
+                            }
+                        }) { Text("Add") }
+                    }
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        blockEntries.forEach { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(entry, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    SettingsStore.removeBlockedApp(context, entry)
+                                    blockEntries = SafetyGuardrails.getEffectiveBlockedEntries(context)
+                                }) { Text("Remove", color = Color(0xFFDC2626)) }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBlocklistDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showPermissionsAuditDialog) {
+        val appDetailsIntent = {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            )
+        }
+        val auditItems = listOf(
+            Triple("Accessibility Service", "Reads screen text & taps controls when you run a task", status.accessibilityGranted to {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }),
+            Triple("Notification Access", "Reads WhatsApp/Telegram/SMS notifications by voice (RAM only)", status.notificationAccessGranted to {
+                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }),
+            Triple("Contacts", "Resolves names & aliases for calls and messages", status.contactsGranted to appDetailsIntent),
+            Triple("SMS", "Sends text messages after your confirmation", status.smsGranted to appDetailsIntent),
+            Triple("Phone / Call", "Places calls & controls speaker/mute after confirmation", status.phoneGranted to appDetailsIntent),
+            Triple("Microphone", "Offline voice commands via headset mic", status.recordAudioGranted to appDetailsIntent),
+            Triple("Display Over Other Apps", "Shows the floating Kriya bubble & plan previews", status.overlayGranted to {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+            })
+        )
+        AlertDialog(
+            onDismissRequest = { showPermissionsAuditDialog = false },
+            title = { Text("Permissions Audit") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    auditItems.forEach { (name, reason, pair) ->
+                        val (granted, openSettings) = pair
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(name, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        if (granted) "Granted" else "Off",
+                                        color = if (granted) Color(0xFF16A34A) else Color(0xFFDC2626),
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                                Text(reason, style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = openSettings) {
+                                    Text("Manage / Revoke in Settings")
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPermissionsAuditDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
     if (showCrashLogsDialog) {
         AlertDialog(
             onDismissRequest = { showCrashLogsDialog = false },
@@ -668,7 +1115,7 @@ fun KriyaSetupScreen() {
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = { requirePrivacyUnlock { selectedTab = 1 } },
                     icon = { Icon(Icons.Default.List, contentDescription = "History") },
                     label = { Text("History") }
                 )
@@ -680,13 +1127,13 @@ fun KriyaSetupScreen() {
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
+                    onClick = { requirePrivacyUnlock { selectedTab = 3 } },
                     icon = { Icon(Icons.Default.Star, contentDescription = "Memory") },
                     label = { Text("Memory") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 4,
-                    onClick = { selectedTab = 4 },
+                    onClick = { requirePrivacyUnlock { selectedTab = 4 } },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
                     label = { Text("Settings") }
                 )
@@ -702,6 +1149,51 @@ fun KriyaSetupScreen() {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = when {
+                            overallStatus == "Ready" -> Color(0xFFDCFCE7)
+                            overallStatus.startsWith("Needs") -> Color(0xFFFEF3C7)
+                            else -> Color(0xFFFEE2E2)
+                        }
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Overall status: $overallStatus",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { showWizardDialog = true }
+                            ) { Text("Wizard") }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    showSelfTestDialog = true
+                                    if (selfTestChecks.isEmpty() && !isRunningSelfTest) {
+                                        isRunningSelfTest = true
+                                        coroutineScope.launch {
+                                            selfTestChecks = SelfTestRunner.runAllChecks(context)
+                                            isRunningSelfTest = false
+                                        }
+                                    }
+                                }
+                            ) { Text("Self-Test") }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    dryRunResults = SelfTestRunner.runDryRunParserSuite()
+                                    showDryRunDialog = true
+                                }
+                            ) { Text("Dry-Run") }
+                        }
+                    }
+                }
+
                 Text(
                     text = "Permissions & Setup",
                     style = MaterialTheme.typography.titleMedium,
@@ -895,6 +1387,31 @@ fun KriyaSetupScreen() {
                     onClick = { showPhoneControlsDialog = true }
                 ) {
                     Text("Phone Controls & Commands (Phase 5.1)")
+                }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (!hasInternetPermission) Color(0xFFDCFCE7) else Color(0xFFFEE2E2)
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (!hasInternetPermission) "Fully offline (No INTERNET permission)" else "Warning: INTERNET permission detected",
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (!hasInternetPermission) Color(0xFF166534) else Color(0xFF991B1B)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { showPermissionsAuditDialog = true }
+                            ) { Text("Permissions Audit") }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { requirePrivacyUnlock { showSafetyLogDialog = true } }
+                            ) { Text("Safety Log") }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -1818,6 +2335,108 @@ fun KriyaSetupScreen() {
                             }
                         ) {
                             Text("Clear message memory")
+                        }
+
+                        Text("Safety & Privacy (Phase 5.4)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Privacy lock (Biometric / PIN)", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Locks Memory, History, Safety Log & Settings",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = privacyLockEnabled,
+                                onCheckedChange = { checked ->
+                                    privacyLockEnabled = checked
+                                    SettingsStore.setPrivacyLockEnabled(context, checked)
+                                }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Max messages/hour: $maxMsgsPerHour", style = MaterialTheme.typography.bodyMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = {
+                                    maxMsgsPerHour = (maxMsgsPerHour - 1).coerceAtLeast(1)
+                                    SettingsStore.setMaxMessagesPerHour(context, maxMsgsPerHour)
+                                }) { Text("-") }
+                                OutlinedButton(onClick = {
+                                    maxMsgsPerHour = (maxMsgsPerHour + 1).coerceAtMost(50)
+                                    SettingsStore.setMaxMessagesPerHour(context, maxMsgsPerHour)
+                                }) { Text("+") }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Max calls/hour: $maxCallsPerHour", style = MaterialTheme.typography.bodyMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = {
+                                    maxCallsPerHour = (maxCallsPerHour - 1).coerceAtLeast(1)
+                                    SettingsStore.setMaxCallsPerHour(context, maxCallsPerHour)
+                                }) { Text("-") }
+                                OutlinedButton(onClick = {
+                                    maxCallsPerHour = (maxCallsPerHour + 1).coerceAtMost(30)
+                                    SettingsStore.setMaxCallsPerHour(context, maxCallsPerHour)
+                                }) { Text("+") }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { showBlocklistDialog = true }
+                            ) { Text("App Blocklist") }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { showSafetyLogDialog = true }
+                            ) { Text("Safety Log") }
+                        }
+
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { showPermissionsAuditDialog = true }
+                        ) { Text("Permissions Audit") }
+
+                        Text("Backup & Restore (Phase 5.5)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Exports skills, memory, routines, aliases, settings & blocklist. Never includes messages or safety log. AI model file must be re-loaded manually.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        backupStatusMsg?.let { msg ->
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { backupExportLauncher.launch("kriya_backup.json") }
+                            ) { Text("Export JSON") }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = { backupImportLauncher.launch(arrayOf("application/json")) }
+                            ) { Text("Import JSON") }
                         }
 
                         Row(

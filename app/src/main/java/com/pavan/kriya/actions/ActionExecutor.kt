@@ -13,6 +13,7 @@ import com.pavan.kriya.data.PermissionHelper
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.messages.MessageMemoryStore
+import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.parser.CallControlAction
 import com.pavan.kriya.parser.CommandParser
@@ -204,6 +205,9 @@ class ActionExecutor(private val context: Context) {
             }
 
             is ParsedCommand.CallContact -> {
+                SafetyGuardrails.canPlaceCall(context)?.let { limitMsg ->
+                    return ExecutionOutcome.Executed(ActionResult.Failure(limitMsg))
+                }
                 Log.d("Kriya", "Handling CallContact query=\"${cmd.contactQuery}\", sim=${cmd.simQuery}")
                 val matches = contactResolver.resolveAll(cmd.contactQuery)
                 when {
@@ -250,6 +254,9 @@ class ActionExecutor(private val context: Context) {
             }
 
             is ParsedCommand.SendSms -> {
+                SafetyGuardrails.canSendMessage(context)?.let { limitMsg ->
+                    return ExecutionOutcome.Executed(ActionResult.Failure(limitMsg))
+                }
                 Log.d("Kriya", "Handling SendSms for query=\"${cmd.contactQuery}\", simQuery=${cmd.simQuery}")
                 val contact = contactResolver.resolve(cmd.contactQuery)
                 if (contact == null) {
@@ -326,12 +333,14 @@ class ActionExecutor(private val context: Context) {
                                 PendingConfirmation(
                                     summary = "Send SMS to ${contact.displayName} (${contact.phoneNumber}): \"$finalMessage\"?",
                                     execute = {
-                                        IntentActions.sendSms(
+                                        val res = IntentActions.sendSms(
                                             context,
                                             contact.displayName,
                                             contact.phoneNumber,
                                             finalMessage
                                         )
+                                        if (res is ActionResult.Success) SafetyGuardrails.recordMessageSent()
+                                        res
                                     }
                                 )
                             )
@@ -341,6 +350,9 @@ class ActionExecutor(private val context: Context) {
             }
 
             is ParsedCommand.SendWhatsApp -> {
+                SafetyGuardrails.canSendMessage(context)?.let { limitMsg ->
+                    return ExecutionOutcome.Executed(ActionResult.Failure(limitMsg))
+                }
                 val contact = contactResolver.resolve(cmd.contactQuery)
                 if (contact == null) {
                     ExecutionOutcome.Executed(
@@ -352,7 +364,7 @@ class ActionExecutor(private val context: Context) {
                         PendingConfirmation(
                             summary = "Send $appTag to ${contact.displayName} (${contact.phoneNumber}): \"${cmd.message}\"?",
                             execute = {
-                                IntentActions.openWhatsAppChat(
+                                val res = IntentActions.openWhatsAppChat(
                                     context,
                                     contact.displayName,
                                     contact.phoneNumber,
@@ -360,6 +372,8 @@ class ActionExecutor(private val context: Context) {
                                     autoTapSend = true,
                                     useBusiness = cmd.useBusiness
                                 )
+                                if (res is ActionResult.Success) SafetyGuardrails.recordMessageSent()
+                                res
                             }
                         )
                     )
@@ -441,12 +455,14 @@ class ActionExecutor(private val context: Context) {
             PendingConfirmation(
                 summary = "Call ${contact.displayName} (${contact.phoneNumber}) via $simLabel?",
                 execute = {
-                    IntentActions.callContact(
+                    val res = IntentActions.callContact(
                         context,
                         contact.displayName,
                         contact.phoneNumber,
                         subId
                     )
+                    if (res is ActionResult.Success) SafetyGuardrails.recordCallPlaced()
+                    res
                 }
             )
         )
@@ -514,11 +530,15 @@ class ActionExecutor(private val context: Context) {
             ?: MessageMemoryStore.findBySender(contactResolver.resolveAlias(targetQuery)).firstOrNull()
 
         if (notifItem != null && notifItem.replyIntent != null && notifItem.remoteInput != null) {
+            SafetyGuardrails.canSendMessage(context)?.let { limitMsg ->
+                return ExecutionOutcome.Executed(ActionResult.Failure(limitMsg))
+            }
             return ExecutionOutcome.NeedsConfirmation(
                 PendingConfirmation(
                     summary = "Reply to ${notifItem.sender} on ${notifItem.appLabel}: \"$replyText\"?",
                     execute = {
                         if (MessageMemoryStore.sendInlineReply(context, notifItem, replyText)) {
+                            SafetyGuardrails.recordMessageSent()
                             ActionResult.Success("Replied to ${notifItem.sender}")
                         } else {
                             ActionResult.Failure("Inline reply failed")

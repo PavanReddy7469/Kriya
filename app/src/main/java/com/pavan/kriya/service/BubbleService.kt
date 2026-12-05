@@ -55,12 +55,15 @@ import com.pavan.kriya.data.MemoryRepository
 import com.pavan.kriya.data.MemoryTeachResult
 import com.pavan.kriya.data.RoutineEntity
 import com.pavan.kriya.data.RoutineRepository
+import com.pavan.kriya.data.SafetyLogRepository
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.parser.CommandParser
 import com.pavan.kriya.parser.ParsedCommand
 import com.pavan.kriya.parser.TeluguNormalizer
+import com.pavan.kriya.safety.RiskTier
+import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.voice.HeadsetSource
 import com.pavan.kriya.voice.OfflineSpeechHelper
@@ -88,6 +91,7 @@ class BubbleService : Service() {
     private lateinit var appResolver: AppResolver
     private lateinit var skillRepository: SkillRepository
     private lateinit var historyRepository: TaskHistoryRepository
+    private lateinit var safetyLogRepository: SafetyLogRepository
     private lateinit var memoryRepository: MemoryRepository
     private lateinit var routineRepository: RoutineRepository
     private lateinit var speechHelper: OfflineSpeechHelper
@@ -129,6 +133,7 @@ class BubbleService : Service() {
         appResolver = AppResolver(applicationContext)
         skillRepository = SkillRepository(applicationContext)
         historyRepository = TaskHistoryRepository(applicationContext)
+        safetyLogRepository = SafetyLogRepository(applicationContext)
         memoryRepository = MemoryRepository(applicationContext)
         routineRepository = RoutineRepository(applicationContext)
         serviceScope.launch { routineRepository.ensureStarterRoutines() }
@@ -138,6 +143,12 @@ class BubbleService : Service() {
             onHeadsetChangedUi?.invoke(source)
         }
         setupMediaSession()
+        KriyaAccessibilityService.instance?.onVolumeKillSwitch = {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                stopAgentLoop()
+                Toast.makeText(applicationContext, "Kriya stopped (kill switch)", Toast.LENGTH_SHORT).show()
+            }
+        }
         isRunning = true
 
         createNotificationChannel()
@@ -167,6 +178,10 @@ class BubbleService : Service() {
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_KILL_SWITCH -> {
+                stopAgentLoop()
+                Toast.makeText(applicationContext, "Kriya stopped", Toast.LENGTH_SHORT).show()
             }
             ACTION_OPEN_COMMAND_BOX -> {
                 SettingsStore.setBubbleHiddenUntilMs(this, 0L)
@@ -361,6 +376,7 @@ class BubbleService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        KriyaAccessibilityService.instance?.onVolumeKillSwitch = null
         stopAgentLoop()
         speechHelper.stop()
         voiceFeedback.shutdown()
@@ -1433,7 +1449,17 @@ class BubbleService : Service() {
         activeAgentJob = serviceScope.launch {
             val taskStartMs = System.currentTimeMillis()
             var scriptToRun = task
+            var riskTier = SafetyGuardrails.classifyPlan(task, task)
             try {
+                val cooldownSec = SafetyGuardrails.cooldownRemainingSeconds()
+                if (cooldownSec > 0) {
+                    val msg = "Cooldown active (${cooldownSec}s left after 2 failed tasks)"
+                    Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+                    safetyLogRepository.record(task, "-", 0, riskTier.name, "Cooldown")
+                    removeAgentOverlay()
+                    return@launch
+                }
+
                 var usedSavedSkill = false
 
                 if (planner != null) {
@@ -1476,6 +1502,78 @@ class BubbleService : Service() {
                         stepText.text = "Plan: $scriptToRun"
                         if (usedVoice) voiceFeedback.speak("Okay, $scriptToRun")
                         delay(900L)
+                    }
+                }
+
+                val blockedMsg = SafetyGuardrails.planTouchesBlockedApp(applicationContext, scriptToRun, appResolver)
+                if (blockedMsg != null) {
+                    Toast.makeText(applicationContext, blockedMsg, Toast.LENGTH_LONG).show()
+                    if (usedVoice) voiceFeedback.speak(blockedMsg)
+                    safetyLogRepository.record(task, "-", 0, "BLOCKED", blockedMsg)
+                    removeAgentOverlay()
+                    return@launch
+                }
+
+                riskTier = SafetyGuardrails.classifyPlan(scriptToRun, task)
+                if (riskTier == RiskTier.MEDIUM || riskTier == RiskTier.HIGH) {
+                    val plainPreview = SafetyGuardrails.describePlanInPlainWords(scriptToRun)
+                    val previewDecision = CompletableDeferred<Boolean>()
+                    stepText.text = if (riskTier == RiskTier.HIGH) {
+                        "HIGH RISK — Tap Confirm after 5s:\n$plainPreview"
+                    } else {
+                        "Plan preview:\n$plainPreview"
+                    }
+                    confirmBtn.text = if (riskTier == RiskTier.HIGH) "Confirm (5s)" else "Run"
+                    cancelBtn.text = "Cancel"
+                    confirmRow.visibility = View.VISIBLE
+                    confirmBtn.isEnabled = riskTier != RiskTier.HIGH
+
+                    val countdownJob = if (riskTier == RiskTier.HIGH) {
+                        launch {
+                            for (sec in 5 downTo 1) {
+                                confirmBtn.text = "Confirm (${sec}s)"
+                                delay(1000L)
+                            }
+                            confirmBtn.text = "Confirm"
+                            confirmBtn.isEnabled = true
+                        }
+                    } else null
+
+                    confirmBtn.setOnClickListener {
+                        countdownJob?.cancel()
+                        confirmRow.visibility = View.GONE
+                        if (!previewDecision.isCompleted) previewDecision.complete(true)
+                    }
+                    cancelBtn.setOnClickListener {
+                        countdownJob?.cancel()
+                        confirmRow.visibility = View.GONE
+                        if (!previewDecision.isCompleted) previewDecision.complete(false)
+                    }
+                    if (usedVoice && riskTier == RiskTier.MEDIUM) {
+                        voiceFeedback.speak("Plan: $plainPreview. Say yes or no.")
+                        speechHelper.startListening(
+                            onPartial = { },
+                            onFinal = { reply ->
+                                val lower = reply.lowercase()
+                                if (lower.contains("yes") || lower.contains("okay") || lower.contains("run")) {
+                                    confirmBtn.performClick()
+                                } else if (lower.contains("no") || lower.contains("cancel") || lower.contains("stop")) {
+                                    cancelBtn.performClick()
+                                }
+                            },
+                            onError = { }
+                        )
+                    } else if (usedVoice && riskTier == RiskTier.HIGH) {
+                        voiceFeedback.speak("High risk action. Please tap Confirm on screen.")
+                    }
+
+                    val approved = previewDecision.await()
+                    confirmBtn.isEnabled = true
+                    confirmBtn.text = "Confirm"
+                    if (!approved) {
+                        safetyLogRepository.record(task, "-", 0, riskTier.name, "Cancelled")
+                        removeAgentOverlay()
+                        return@launch
                     }
                 }
 
@@ -1541,6 +1639,12 @@ class BubbleService : Service() {
                 )
 
                 val elapsedMs = System.currentTimeMillis() - taskStartMs
+                val stepsCount = when (result) {
+                    is AgentLoopResult.Completed -> result.steps
+                    is AgentLoopResult.Failed -> result.steps
+                    is AgentLoopResult.Stopped -> result.steps
+                }
+                SafetyGuardrails.recordTaskOutcome(result is AgentLoopResult.Completed)
                 val finalMsg = when (result) {
                     is AgentLoopResult.Completed -> {
                         if (useLlm && !usedSavedSkill) {
@@ -1560,6 +1664,13 @@ class BubbleService : Service() {
                     planScript = scriptToRun,
                     outcome = finalMsg,
                     timeTakenMs = elapsedMs
+                )
+                safetyLogRepository.record(
+                    taskText = task,
+                    appName = preferredPkg ?: "-",
+                    stepsCount = stepsCount,
+                    riskTier = riskTier.name,
+                    outcome = finalMsg
                 )
                 val toastLength = if (result is AgentLoopResult.Failed) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
                 Toast.makeText(applicationContext, finalMsg, toastLength).show()
@@ -1703,6 +1814,8 @@ class BubbleService : Service() {
         activeAgentLoop = null
         activeAgentJob?.cancel()
         activeAgentJob = null
+        voiceFeedback.stop()
+        speechHelper.stop()
         removeAgentOverlay()
     }
 
@@ -2035,12 +2148,20 @@ class BubbleService : Service() {
             askIntent
         ).addRemoteInput(remoteInput).build()
 
+        val killIntent = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, BubbleService::class.java).apply { action = ACTION_KILL_SWITCH },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_kriya_bubble)
             .setContentTitle(getString(R.string.bubble_notification_title))
             .setContentText(getString(R.string.bubble_notification_text))
             .setContentIntent(openBoxIntent)
             .addAction(askAction)
+            .addAction(0, "Stop Kriya", killIntent)
             .addAction(0, "Stop Bubble", stopIntent)
             .setOngoing(true)
             .build()
@@ -2059,6 +2180,7 @@ class BubbleService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val KEY_TEXT_REPLY = "key_kriya_text_reply"
         const val ACTION_STOP = "com.pavan.kriya.ACTION_STOP_BUBBLE"
+        const val ACTION_KILL_SWITCH = "com.pavan.kriya.ACTION_KILL_SWITCH"
         const val ACTION_OPEN_COMMAND_BOX = "com.pavan.kriya.ACTION_OPEN_COMMAND_BOX"
         const val ACTION_ASK_KRIYA = "com.pavan.kriya.ACTION_ASK_KRIYA"
         const val ACTION_RUN_TASK = "com.pavan.kriya.ACTION_RUN_TASK"
