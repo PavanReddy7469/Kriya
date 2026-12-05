@@ -42,6 +42,21 @@ class OfflineSpeechHelper(private val context: Context) {
 
         stop()
 
+        val cmdLang = SettingsStore.getCommandLanguage(context)
+        val initialLang = when {
+            cmdLang == "te" || cmdLang == "auto" -> "te-IN"
+            else -> SettingsStore.getVoiceLanguage(context)
+        }
+        startWithLanguage(initialLang, allowFallbackToEn = initialLang == "te-IN", onPartial, onFinal, onError)
+    }
+
+    private fun startWithLanguage(
+        language: String,
+        allowFallbackToEn: Boolean,
+        onPartial: (String) -> Unit,
+        onFinal: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
         val sr = createRecognizer()
         if (sr == null) {
             onError(
@@ -54,7 +69,6 @@ class OfflineSpeechHelper(private val context: Context) {
         recognizer = sr
         startMs = System.currentTimeMillis()
 
-        val language = SettingsStore.getVoiceLanguage(context)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
@@ -75,6 +89,16 @@ class OfflineSpeechHelper(private val context: Context) {
 
             override fun onError(error: Int) {
                 val latency = System.currentTimeMillis() - startMs
+                if (allowFallbackToEn &&
+                    (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+                ) {
+                    Log.w(TAG, "Offline $language pack missing; falling back to en-IN. Download te-IN in Settings → On-device speech recognition.")
+                    cleanup()
+                    onPartial("Offline Telugu pack missing (download te-IN in Speech settings); using en-IN…")
+                    startWithLanguage("en-IN", allowFallbackToEn = false, onPartial, onFinal, onError)
+                    return
+                }
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that"
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard"

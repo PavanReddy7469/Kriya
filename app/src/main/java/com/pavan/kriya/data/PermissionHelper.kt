@@ -1,6 +1,7 @@
 package com.pavan.kriya.data
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
+import com.pavan.kriya.messages.KriyaNotificationListener
 import com.pavan.kriya.service.KriyaAccessibilityService
 
 data class PermissionStatus(
@@ -22,7 +24,10 @@ data class PermissionStatus(
     val batteryUnrestricted: Boolean,
     val recordAudioGranted: Boolean,
     val callLogGranted: Boolean,
-    val answerCallsGranted: Boolean
+    val answerCallsGranted: Boolean,
+    val writeSettingsGranted: Boolean,
+    val dndAccessGranted: Boolean,
+    val notificationAccessGranted: Boolean
 ) {
     val allCoreGranted: Boolean
         get() = contactsGranted && phoneGranted && smsGranted && overlayGranted && notificationsGranted
@@ -49,8 +54,31 @@ object PermissionHelper {
             batteryUnrestricted = isBatteryOptimizationIgnored(context),
             recordAudioGranted = hasPermission(context, Manifest.permission.RECORD_AUDIO),
             callLogGranted = hasPermission(context, Manifest.permission.READ_CALL_LOG),
-            answerCallsGranted = hasPermission(context, Manifest.permission.ANSWER_PHONE_CALLS)
+            answerCallsGranted = hasPermission(context, Manifest.permission.ANSWER_PHONE_CALLS),
+            writeSettingsGranted = Settings.System.canWrite(context),
+            dndAccessGranted = isDndPolicyAccessGranted(context),
+            notificationAccessGranted = isNotificationListenerEnabled(context)
         )
+    }
+
+    fun isNotificationListenerEnabled(context: Context): Boolean {
+        val expected = ComponentName(context, KriyaNotificationListener::class.java)
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            "enabled_notification_listeners"
+        ) ?: return false
+        val splitter = TextUtils.SimpleStringSplitter(':')
+        splitter.setString(enabled)
+        while (splitter.hasNext()) {
+            val comp = ComponentName.unflattenFromString(splitter.next())
+            if (comp != null && comp == expected) return true
+        }
+        return false
+    }
+
+    fun isDndPolicyAccessGranted(context: Context): Boolean {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        return nm.isNotificationPolicyAccessGranted
     }
 
     fun isBatteryOptimizationIgnored(context: Context): Boolean {

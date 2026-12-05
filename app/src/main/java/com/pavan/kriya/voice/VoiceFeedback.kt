@@ -16,11 +16,16 @@ class VoiceFeedback(private val context: Context) {
 
     private var tts: TextToSpeech? = null
     private var isReady = false
+    private var isTeluguAvailable = false
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val enIn = Locale("en", "IN")
+                val teIn = Locale("te", "IN")
+                val teStatus = tts?.isLanguageAvailable(teIn) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                isTeluguAvailable = teStatus >= TextToSpeech.LANG_AVAILABLE
+
                 val res = tts?.setLanguage(enIn)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.setLanguage(Locale.ENGLISH)
@@ -40,17 +45,30 @@ class VoiceFeedback(private val context: Context) {
                     }
                 })
                 isReady = true
-                Log.d(TAG, "VoiceFeedback TTS ready (en-IN)")
+                Log.d(TAG, "VoiceFeedback TTS ready (en-IN, teAvailable=$isTeluguAvailable)")
             } else {
                 Log.w(TAG, "VoiceFeedback TTS init failed: status=$status")
             }
         }
     }
 
-    fun speak(text: String) {
+    fun speak(text: String, commandLanguage: String = "en") {
         if (!SettingsStore.isSpeakResponses(context)) return
         if (!isReady || text.isBlank()) return
-        Log.d(TAG, "TTS speak: \"$text\"")
+
+        val replySetting = SettingsStore.getSpokenReplyLanguage(context)
+        val useTelugu = when (replySetting) {
+            "te" -> isTeluguAvailable
+            "en" -> false
+            else -> commandLanguage == "te" && isTeluguAvailable
+        }
+        val targetLocale = if (useTelugu) Locale("te", "IN") else Locale("en", "IN")
+        val langRes = tts?.setLanguage(targetLocale)
+        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts?.setLanguage(Locale.ENGLISH)
+        }
+
+        Log.d(TAG, "TTS speak ($targetLocale): \"$text\"")
         isCurrentlySpeaking = true
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "kriya_${System.currentTimeMillis()}")
     }

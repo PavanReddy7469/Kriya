@@ -24,6 +24,10 @@ object SettingsStore {
     private const val KEY_AUTO_STOP_SCREEN_OFF = "auto_stop_screen_off_30m"
     private const val KEY_LISTENING_DATE = "listening_date"
     private const val KEY_LISTENING_MS = "listening_ms_today"
+    private const val KEY_COMMAND_LANGUAGE = "command_language"
+    private const val KEY_SPOKEN_REPLY_LANGUAGE = "spoken_reply_language"
+    private const val KEY_READ_MESSAGES_HEADSET_ONLY = "read_messages_headset_only"
+    private const val KEY_MSG_APP_PREFIX = "msg_app_enabled_"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -128,5 +132,33 @@ object SettingsStore {
             .putString(KEY_LISTENING_DATE, today)
             .putLong(KEY_LISTENING_MS, current + deltaMs)
             .apply()
+    }
+
+    fun getCommandLanguage(context: Context): String =
+        prefs(context).getString(KEY_COMMAND_LANGUAGE, "auto") ?: "auto"
+
+    fun setCommandLanguage(context: Context, lang: String) {
+        prefs(context).edit().putString(KEY_COMMAND_LANGUAGE, lang).apply()
+    }
+
+    fun getSpokenReplyLanguage(context: Context): String =
+        prefs(context).getString(KEY_SPOKEN_REPLY_LANGUAGE, "auto") ?: "auto"
+
+    fun setSpokenReplyLanguage(context: Context, lang: String) {
+        prefs(context).edit().putString(KEY_SPOKEN_REPLY_LANGUAGE, lang).apply()
+    }
+
+    fun isReadMessagesHeadsetOnly(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_READ_MESSAGES_HEADSET_ONLY, true)
+
+    fun setReadMessagesHeadsetOnly(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_READ_MESSAGES_HEADSET_ONLY, enabled).apply()
+    }
+
+    fun isMessageAppEnabled(context: Context, appLabel: String): Boolean =
+        prefs(context).getBoolean("$KEY_MSG_APP_PREFIX${appLabel.lowercase()}", true)
+
+    fun setMessageAppEnabled(context: Context, appLabel: String, enabled: Boolean) {
+        prefs(context).edit().putBoolean("$KEY_MSG_APP_PREFIX${appLabel.lowercase()}", enabled).apply()
     }
 }

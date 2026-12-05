@@ -41,6 +41,37 @@ Kriya supports fully offline on-device screen control using **LiteRT-LM** and **
 - `"open settings and turn on dark mode"`
 - `"open WhatsApp and open chat with Ravi"`
 
+## Phase 5.1: Instant Phone Controls (Rule-Based, No LLM)
+- **Hardware & Audio**: `flashlight on` / `flashlight off`, `volume up` / `volume down` / `volume 70%` / `mute volume` / `unmute volume`, `silent mode` / `vibrate mode` / `normal mode`
+- **System Settings** (requires Modify System Settings): `brightness 80%` / `brightness up` / `brightness down` / `auto brightness`, `rotation lock on` / `rotation lock off`, `screen timeout 1 minute` / `screen timeout 30 seconds`
+- **Do Not Disturb** (requires Notification Policy access): `do not disturb on` / `dnd off`
+- **Verified Panel Toggles** (requires Accessibility Service): `wifi on` / `wifi off`, `bluetooth on` / `bluetooth off`, `mobile data on` / `mobile data off`, `hotspot on` / `hotspot off`, `location on` / `location off`, `dark mode on` / `dark mode off`
+- **Status Questions** (toast & speech, no UI): `battery level`, `is wifi on?`, `what time is it`, `storage left`
+
+## Phase 5.2: Telugu & Tenglish Support
+Editable dictionary stored in `app/src/main/assets/telugu_dictionary.json`.
+
+| Telugu / Tenglish | English Equivalent |
+| --- | --- |
+| `అమ్మకు కాల్ చేయి` / `amma ki call cheyyi` | `call amma` |
+| `టార్చ్ ఆన్ చెయ్యి` / `torch veyyi` | `flashlight on` |
+| `టార్చ్ ఆఫ్ చెయ్యి` / `torch aapu` | `flashlight off` |
+| `వాల్యూమ్ పెంచు` / `volume penchu` | `volume up` |
+| `వాల్యూమ్ తగ్గించు` / `volume tagginchu` | `volume down` |
+| `యూట్యూబ్ ఓపెన్ చెయ్యి` / `youtube open cheyyi` | `open youtube` |
+| `6 గంటలకు అలారం పెట్టు` / `ఆరు గంటలకు అలారం పెట్టు` | `set alarm 6am` |
+| `రవికి వాట్సాప్ లో హాయ్ పంపు` / `ravi ki whatsapp lo hi pampu` | `WhatsApp ravi hi` |
+| `వైఫై ఆన్ చెయ్యి` / `wifi on cheyyi` | `wifi on` |
+| `బ్యాటరీ ఎంత ఉంది` / `battery entha undi` | `battery level` |
+| `రవికి ఓకే అని రిప్లై చెయ్యి` / `ravi ki okay ani reply cheyyi` | `reply okay to ravi` |
+
+## Phase 5.3: Messages by Voice
+Requires **Notification Access** (never stores message text on disk or in logs; always excludes banking/UPI/payment apps and 4–8 digit OTP codes).
+- **Read**: `read my new messages`, `who messaged me`, `read Ravi's message`, `any messages from amma` (reads max 3 at a time, then asks `"Read more?"`)
+- **Reply** (uses inline `RemoteInput` when available, always confirms draft before sending): `reply okay to Ravi`, `reply I'm coming`, `tell Ravi I'll call later`
+- **Summarize** (on-device LLM on up to last 5 messages, max 300 chars each): `summarize my messages`
+- **Manage**: `mark as read`, `clear message memory`
+
 ## Project Structure
 ```text
 app/src/main/java/com/pavan/kriya/

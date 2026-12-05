@@ -8,6 +8,7 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.pavan.kriya.data.AppResolver
 import com.pavan.kriya.data.MemoryRepository
+import com.pavan.kriya.messages.MessageNotificationItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
@@ -203,6 +204,50 @@ Reply with ONE valid JSON action to recover, e.g. {"action":"tap","target":"Sear
         action
     }
 
+    /**
+     * Summarizes at most the last 5 buffered messages (truncated to 300 chars each).
+     * Logs only count and latency, never message content.
+     */
+    suspend fun summarizeMessages(messages: List<MessageNotificationItem>): Result<String> = withContext(Dispatchers.IO) {
+        val slice = messages.take(5)
+        if (slice.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("No messages to summarize"))
+        }
+        val engine = LlmManager.getEngine()
+            ?: return@withContext Result.failure(IllegalStateException("Load the AI model first"))
+
+        LlmManager.touchIdleTimer()
+        val startMs = System.currentTimeMillis()
+        val promptBody = slice.joinToString("\n") { item ->
+            "${item.appLabel} from ${item.sender}: ${item.text.take(300)}"
+        }
+
+        val summary = withTimeoutOrNull(LLM_TIMEOUT_MS) {
+            var conv: Conversation? = null
+            try {
+                conv = engine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of("Summarize the user's messages briefly in 2 to 3 short spoken sentences. Do not invent details."),
+                        samplerConfig = SamplerConfig(temperature = 0.2, topK = 10, topP = 0.95)
+                    )
+                )
+                activeConversation = conv
+                conv.sendMessageAsync("Messages (${slice.size}):\n$promptBody").toList().joinToString("").trim()
+            } finally {
+                activeConversation = null
+                runCatching { conv?.close() }
+            }
+        }
+
+        val latencyMs = System.currentTimeMillis() - startMs
+        Log.i(TAG, "Message summary | count=${slice.size} | latency=${latencyMs}ms")
+        if (summary.isNullOrBlank()) {
+            Result.failure(IllegalStateException("Could not summarize messages in time"))
+        } else {
+            Result.success(summary)
+        }
+    }
+
     companion object {
         private const val TAG = "Kriya"
         const val LLM_TIMEOUT_MS = 45_000L
@@ -213,6 +258,7 @@ Rules:
 - Only open apps from the provided Installed apps list.
 - Use tap Search ONLY when the user names a specific item to find. For generic requests, use the app's Home screen.
 - Copy the user's search words exactly; never drop or change words.
+- The task may be in Telugu or Tenglish. Understand it, but keep names and search text exactly as spoken (keep Telugu script as-is, do not translate song or contact names). Output the plan in the normal English step syntax.
 - Output ONLY the script line and nothing else.
 
 Examples:
@@ -223,7 +269,11 @@ Examples:
 "search om telugu trailer on youtube" -> open youtube; tap Search; type om telugu trailer; enter; tap first result; done
 "play my recently played playlist on spotify" -> open spotify; tap Home; tap first under Recently played; tap Play; done
 "turn on dark mode" -> open settings; tap Display; tap Dark theme; done
-"open whatsapp chat with ravi" -> open whatsapp; tap Search; type ravi; tap ravi; done"""
+"open whatsapp chat with ravi" -> open whatsapp; tap Search; type ravi; tap ravi; done
+"యూట్యూబ్‌లో బాహుబలి ట్రైలర్ ప్లే చెయ్యి" -> open youtube; tap Search; type బాహుబలి ట్రైలర్; enter; tap first result; done
+"స్పాటిఫై లో సాంగ్స్ ప్లే చెయ్యి" -> open spotify; tap Home; tap first under Recently played; tap Play; done
+"డార్క్ మోడ్ ఆన్ చెయ్యి" -> open settings; tap Display; tap Dark theme; done
+"రవి తో వాట్సాప్ చాట్ ఓపెన్ చెయ్యి" -> open whatsapp; tap Search; type రవి; tap రవి; done"""
 
         private const val RECOVERY_SYSTEM_PROMPT = """You recover a failed Android UI step.
 Reply with ONE JSON object only using: tap, type, enter, scroll, back, home, open_app, wait, done."""

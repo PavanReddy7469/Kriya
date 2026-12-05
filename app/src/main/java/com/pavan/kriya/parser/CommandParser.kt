@@ -81,13 +81,26 @@ object CommandParser {
         val trimmed = input.trim().replace(Regex("""\s+"""), " ")
         if (trimmed.isEmpty()) return ParsedCommand.Unknown(input)
 
-        val parsed = parseAlarm(trimmed)
-            ?: parseCallControl(trimmed)
-            ?: parseRedial(trimmed)
-            ?: parseWhatsApp(trimmed)
-            ?: parseSms(trimmed)
-            ?: parseCall(trimmed)
-            ?: parseOpenApp(trimmed, isKnownApp)
+        val effectiveText = TeluguNormalizer.translateToEnglishCommand(trimmed) ?: trimmed
+
+        val parsed = parseAlarm(effectiveText)
+            ?: parseMessageCommands(effectiveText)
+            ?: parseStatusQuery(effectiveText)
+            ?: parseFlashlight(effectiveText)
+            ?: parseVolume(effectiveText)
+            ?: parseRinger(effectiveText)
+            ?: parseBrightness(effectiveText)
+            ?: parseDoNotDisturb(effectiveText)
+            ?: parsePanelToggle(effectiveText)
+            ?: parseRotationLock(effectiveText)
+            ?: parseScreenTimeout(effectiveText)
+            ?: parseDarkMode(effectiveText)
+            ?: parseCallControl(effectiveText)
+            ?: parseRedial(effectiveText)
+            ?: parseWhatsApp(effectiveText)
+            ?: parseSms(effectiveText)
+            ?: parseCall(effectiveText)
+            ?: parseOpenApp(effectiveText, isKnownApp)
             ?: ParsedCommand.Unknown(trimmed)
 
         Log.d("Kriya", "CommandParser.parse(\"$trimmed\") -> $parsed")
@@ -286,5 +299,224 @@ object CommandParser {
             return null
         }
         return ParsedCommand.OpenApp(appQuery = appName)
+    }
+
+    private fun parseStatusQuery(text: String): ParsedCommand.StatusQuery? {
+        val rawLower = text.lowercase().trim()
+        val hasQuestion = rawLower.endsWith("?")
+        val lower = rawLower.trimEnd('?', '.', '!')
+        return when {
+            lower == "battery" || lower == "battery level" || lower == "battery percentage" ||
+                lower == "battery status" || lower.contains("how much battery") ->
+                ParsedCommand.StatusQuery(StatusQueryType.BATTERY)
+
+            (hasQuestion && (lower == "wifi on" || lower == "wi-fi on")) ||
+                lower == "is wifi on" || lower == "is wi-fi on" || lower == "wifi status" ||
+                lower == "is wifi connected" ->
+                ParsedCommand.StatusQuery(StatusQueryType.WIFI)
+
+            lower == "time" || lower == "what time is it" || lower == "what's the time" ||
+                lower == "whats the time" || lower == "current time" || lower == "tell me the time" ->
+                ParsedCommand.StatusQuery(StatusQueryType.TIME)
+
+            lower == "storage" || lower == "storage left" || lower == "free storage" ||
+                lower == "how much storage" || lower == "space left" || lower == "storage status" ->
+                ParsedCommand.StatusQuery(StatusQueryType.STORAGE)
+
+            else -> null
+        }
+    }
+
+    private fun parseFlashlight(text: String): ParsedCommand.Flashlight? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        return when {
+            lower in setOf("flashlight on", "torch on", "turn on flashlight", "turn on the flashlight", "turn flashlight on", "turn on torch", "turn torch on", "enable flashlight") ->
+                ParsedCommand.Flashlight(true)
+            lower in setOf("flashlight off", "torch off", "turn off flashlight", "turn off the flashlight", "turn flashlight off", "turn off torch", "turn torch off", "disable flashlight") ->
+                ParsedCommand.Flashlight(false)
+            else -> null
+        }
+    }
+
+    private fun parseVolume(text: String): ParsedCommand.Volume? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        when (lower) {
+            "volume up", "increase volume", "turn up volume", "turn volume up", "louder", "raise volume" ->
+                return ParsedCommand.Volume(VolumeAction.UP)
+            "volume down", "decrease volume", "turn down volume", "turn volume down", "quieter", "lower volume" ->
+                return ParsedCommand.Volume(VolumeAction.DOWN)
+            "mute volume", "mute media", "mute audio", "mute sound" ->
+                return ParsedCommand.Volume(VolumeAction.MUTE)
+            "unmute volume", "unmute media", "unmute audio", "unmute sound" ->
+                return ParsedCommand.Volume(VolumeAction.UNMUTE)
+        }
+        val pctMatch = Regex("""^(?:set\s+)?volume(?:\s+to)?\s+(\d{1,3})\s*%?$""").matchEntire(lower)
+        if (pctMatch != null) {
+            val pct = pctMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100) ?: return null
+            return ParsedCommand.Volume(VolumeAction.SET_PERCENT, pct)
+        }
+        return null
+    }
+
+    private fun parseRinger(text: String): ParsedCommand.Ringer? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        return when (lower) {
+            "silent", "silent mode", "ringer silent", "put phone on silent", "set ringer to silent" ->
+                ParsedCommand.Ringer(RingerMode.SILENT)
+            "vibrate", "vibrate mode", "ringer vibrate", "put phone on vibrate", "set ringer to vibrate" ->
+                ParsedCommand.Ringer(RingerMode.VIBRATE)
+            "normal mode", "ringer normal", "ring mode", "sound mode", "set ringer to normal" ->
+                ParsedCommand.Ringer(RingerMode.NORMAL)
+            else -> null
+        }
+    }
+
+    private fun parseBrightness(text: String): ParsedCommand.Brightness? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        when (lower) {
+            "brightness up", "increase brightness", "turn up brightness", "brighter" ->
+                return ParsedCommand.Brightness(BrightnessAction.UP)
+            "brightness down", "decrease brightness", "turn down brightness", "dimmer" ->
+                return ParsedCommand.Brightness(BrightnessAction.DOWN)
+            "auto brightness", "brightness auto", "adaptive brightness", "turn on auto brightness" ->
+                return ParsedCommand.Brightness(BrightnessAction.AUTO)
+        }
+        val pctMatch = Regex("""^(?:set\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*%?$""").matchEntire(lower)
+        if (pctMatch != null) {
+            val pct = pctMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 100) ?: return null
+            return ParsedCommand.Brightness(BrightnessAction.SET_PERCENT, pct)
+        }
+        return null
+    }
+
+    private fun parseDoNotDisturb(text: String): ParsedCommand.DoNotDisturb? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        return when (lower) {
+            "do not disturb on", "dnd on", "turn on do not disturb", "enable do not disturb", "turn on dnd", "enable dnd" ->
+                ParsedCommand.DoNotDisturb(true)
+            "do not disturb off", "dnd off", "turn off do not disturb", "disable do not disturb", "turn off dnd", "disable dnd" ->
+                ParsedCommand.DoNotDisturb(false)
+            else -> null
+        }
+    }
+
+    private fun parsePanelToggle(text: String): ParsedCommand.PanelToggle? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        val match = Regex("""^(?:(turn\s+on|enable|switch\s+on)\s+(.+)|(turn\s+off|disable|switch\s+off)\s+(.+)|(.+?)\s+(on|off))$""")
+            .matchEntire(lower) ?: return null
+
+        val (rawTarget, on) = when {
+            match.groupValues[1].isNotEmpty() -> match.groupValues[2].trim() to true
+            match.groupValues[3].isNotEmpty() -> match.groupValues[4].trim() to false
+            else -> match.groupValues[5].trim() to (match.groupValues[6] == "on")
+        }
+
+        val target = when (rawTarget.removePrefix("the ").trim()) {
+            "wifi", "wi-fi" -> PanelToggleTarget.WIFI
+            "bluetooth", "bt" -> PanelToggleTarget.BLUETOOTH
+            "mobile data", "cellular data", "data" -> PanelToggleTarget.MOBILE_DATA
+            "hotspot", "wi-fi hotspot", "wifi hotspot", "tethering" -> PanelToggleTarget.HOTSPOT
+            "location", "gps" -> PanelToggleTarget.LOCATION
+            else -> null
+        } ?: return null
+
+        return ParsedCommand.PanelToggle(target, on)
+    }
+
+    private fun parseRotationLock(text: String): ParsedCommand.RotationLock? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        return when (lower) {
+            "rotation lock on", "lock rotation", "auto rotate off", "auto-rotate off", "turn off auto rotate", "turn off auto-rotate" ->
+                ParsedCommand.RotationLock(true)
+            "rotation lock off", "unlock rotation", "auto rotate on", "auto-rotate on", "turn on auto rotate", "turn on auto-rotate" ->
+                ParsedCommand.RotationLock(false)
+            else -> null
+        }
+    }
+
+    private fun parseScreenTimeout(text: String): ParsedCommand.ScreenTimeout? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        val match = Regex("""^(?:set\s+)?screen\s+timeout(?:\s+to)?\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)?$""")
+            .matchEntire(lower) ?: return null
+        val num = match.groupValues[1].toIntOrNull() ?: return null
+        val unit = match.groupValues[2]
+        val seconds = if (unit.startsWith("m")) num * 60 else num
+        if (seconds !in 5..1800) return null
+        return ParsedCommand.ScreenTimeout(seconds)
+    }
+
+    private fun parseDarkMode(text: String): ParsedCommand.DarkMode? {
+        val lower = text.lowercase().removePrefix("please ").trim()
+        return when (lower) {
+            "dark mode on", "turn on dark mode", "enable dark mode", "dark theme on", "turn on dark theme" ->
+                ParsedCommand.DarkMode(true)
+            "dark mode off", "turn off dark mode", "disable dark mode", "dark theme off", "turn off dark theme", "light mode" ->
+                ParsedCommand.DarkMode(false)
+            else -> null
+        }
+    }
+
+    private fun parseMessageCommands(text: String): ParsedCommand? {
+        val clean = text.trim()
+        val lower = clean.lowercase().trimEnd('?', '.', '!')
+
+        if (lower == "who messaged me" || lower == "who sent me messages" || lower == "who sent messages") {
+            return ParsedCommand.WhoMessaged
+        }
+        if (lower == "summarize my messages" || lower == "summarize messages" || lower == "summarise my messages") {
+            return ParsedCommand.SummarizeMessages
+        }
+        if (lower == "clear message memory" || lower == "clear messages memory" || lower == "clear my messages") {
+            return ParsedCommand.ClearMessageMemory
+        }
+        if (lower == "mark as read" || lower == "mark messages as read" || lower == "mark all as read") {
+            return ParsedCommand.MarkMessagesRead
+        }
+        if (lower == "read my new messages" || lower == "read new messages" || lower == "read my messages" || lower == "read messages") {
+            return ParsedCommand.ReadMessages(senderQuery = null)
+        }
+
+        // "read Ravi's message" / "read messages from Ravi"
+        Regex("""^read\s+(.+?)'s\s+messages?$""", RegexOption.IGNORE_CASE).matchEntire(clean.trimEnd('?', '.', '!'))?.let { m ->
+            val sender = m.groupValues[1].trim()
+            if (sender.isNotEmpty() && !sender.equals("my", ignoreCase = true)) {
+                return ParsedCommand.ReadMessages(senderQuery = sender)
+            }
+        }
+        Regex("""^(?:read\s+)?(?:any\s+)?messages?\s+from\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .matchEntire(clean.trimEnd('?', '.', '!'))?.let { m ->
+                val sender = m.groupValues[1].trim()
+                if (sender.isNotEmpty()) return ParsedCommand.ReadMessages(senderQuery = sender)
+            }
+
+        // "reply <msg> to <sender>"
+        Regex("""^reply\s+(.+?)\s+to\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(clean)?.let { m ->
+            val msg = m.groupValues[1].trim()
+            val sender = m.groupValues[2].trim()
+            if (msg.isNotEmpty() && sender.isNotEmpty()) {
+                return ParsedCommand.ReplyMessage(senderQuery = sender, replyText = msg)
+            }
+        }
+
+        // "reply <msg>"
+        Regex("""^reply\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(clean)?.let { m ->
+            val msg = m.groupValues[1].trim()
+            if (msg.isNotEmpty()) {
+                return ParsedCommand.ReplyMessage(senderQuery = null, replyText = msg)
+            }
+        }
+
+        // "tell <sender> <msg>"
+        Regex("""^tell\s+(\S+)\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(clean)?.let { m ->
+            val sender = m.groupValues[1].trim()
+            val msg = m.groupValues[2].trim()
+            if (sender.isNotEmpty() && msg.isNotEmpty() &&
+                !sender.equals("me", ignoreCase = true)
+            ) {
+                return ParsedCommand.ReplyMessage(senderQuery = sender, replyText = msg)
+            }
+        }
+
+        return null
     }
 }

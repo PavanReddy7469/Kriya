@@ -60,6 +60,7 @@ import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.parser.CommandParser
 import com.pavan.kriya.parser.ParsedCommand
+import com.pavan.kriya.parser.TeluguNormalizer
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.voice.HeadsetSource
 import com.pavan.kriya.voice.OfflineSpeechHelper
@@ -122,6 +123,7 @@ class BubbleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        TeluguNormalizer.init(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         actionExecutor = ActionExecutor(applicationContext)
         appResolver = AppResolver(applicationContext)
@@ -216,21 +218,113 @@ class BubbleService : Service() {
             val phase1 = CommandParser.parse(cmdText) { appName ->
                 appResolver.resolve(appName) != null
             }
+            if (phase1 is ParsedCommand.DarkMode) {
+                serviceScope.launch {
+                    val existingSkill = skillRepository.findMatchingSkill(cmdText)
+                    if (existingSkill != null) {
+                        startAgentTask(cmdText, useLlm = true)
+                    } else {
+                        when (val outcome = actionExecutor.handleCommand(cmdText)) {
+                            is ExecutionOutcome.AsyncTask -> {
+                                Toast.makeText(applicationContext, outcome.initialMessage, Toast.LENGTH_SHORT).show()
+                                val res = outcome.run()
+                                val msg = when (res) {
+                                    is ActionResult.Success -> res.message
+                                    is ActionResult.Failure -> res.reason
+                                }
+                                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                                if (lastCommandWasVoice) voiceFeedback.speak(msg)
+                                historyRepository.record(cmdText, "PhoneControl", msg, 0L)
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+                return
+            }
+
             if (phase1 !is ParsedCommand.Unknown) {
                 when (val outcome = actionExecutor.handleCommand(cmdText)) {
                     is ExecutionOutcome.Executed -> {
                         when (val res = outcome.result) {
                             is ActionResult.Success -> {
                                 Toast.makeText(applicationContext, res.message, Toast.LENGTH_SHORT).show()
+                                val shouldSpeak = lastCommandWasVoice ||
+                                    phase1 is ParsedCommand.StatusQuery ||
+                                    phase1 is ParsedCommand.ReadMessages ||
+                                    phase1 is ParsedCommand.WhoMessaged
+                                if (shouldSpeak) {
+                                    val cmdLang = TeluguNormalizer.detectCommandLanguage(
+                                        cmdText,
+                                        SettingsStore.getCommandLanguage(this)
+                                    )
+                                    voiceFeedback.speak(res.message, cmdLang)
+                                }
+                                if (phase1 is ParsedCommand.ReadMessages &&
+                                    res.message.endsWith("Read more?") &&
+                                    lastCommandWasVoice
+                                ) {
+                                    listenForReadMore(phase1.senderQuery, offset = 3)
+                                }
                                 serviceScope.launch {
                                     historyRepository.record(cmdText, "Phase 1", res.message, 0L)
                                 }
                                 return
                             }
-                            is ActionResult.Failure -> Unit // Fall back to AI planner
+                            is ActionResult.Failure -> {
+                                if (phase1 is ParsedCommand.Flashlight ||
+                                    phase1 is ParsedCommand.Volume ||
+                                    phase1 is ParsedCommand.Ringer ||
+                                    phase1 is ParsedCommand.Brightness ||
+                                    phase1 is ParsedCommand.DoNotDisturb ||
+                                    phase1 is ParsedCommand.RotationLock ||
+                                    phase1 is ParsedCommand.ScreenTimeout ||
+                                    phase1 is ParsedCommand.StatusQuery ||
+                                    phase1 is ParsedCommand.ReadMessages ||
+                                    phase1 is ParsedCommand.WhoMessaged ||
+                                    phase1 is ParsedCommand.SummarizeMessages ||
+                                    phase1 is ParsedCommand.ReplyMessage
+                                ) {
+                                    Toast.makeText(applicationContext, res.reason, Toast.LENGTH_LONG).show()
+                                    if (lastCommandWasVoice) voiceFeedback.speak(res.reason)
+                                    return
+                                }
+                            }
                         }
                     }
-                    is ExecutionOutcome.NeedsConfirmation,
+                    is ExecutionOutcome.AsyncTask -> {
+                        Toast.makeText(applicationContext, outcome.initialMessage, Toast.LENGTH_SHORT).show()
+                        if (phase1 is ParsedCommand.SummarizeMessages || lastCommandWasVoice) {
+                            voiceFeedback.speak(outcome.initialMessage)
+                        }
+                        serviceScope.launch {
+                            val res = outcome.run()
+                            val msg = when (res) {
+                                is ActionResult.Success -> res.message
+                                is ActionResult.Failure -> res.reason
+                            }
+                            Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+                            if (lastCommandWasVoice || phase1 is ParsedCommand.SummarizeMessages) {
+                                voiceFeedback.speak(msg)
+                            }
+                            historyRepository.record(cmdText, "PhoneControl", msg, 0L)
+                        }
+                        return
+                    }
+                    is ExecutionOutcome.NeedsConfirmation -> {
+                        if (lastCommandWasVoice) {
+                            voiceFeedback.speak("${outcome.pending.summary} Say yes or no.")
+                        }
+                        if (Settings.canDrawOverlays(this)) {
+                            showCommandPanel()
+                        }
+                        Toast.makeText(
+                            applicationContext,
+                            outcome.pending.summary,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return
+                    }
                     is ExecutionOutcome.NeedsSimChoice,
                     is ExecutionOutcome.NeedsChoice -> {
                         if (Settings.canDrawOverlays(this)) {
@@ -402,6 +496,32 @@ class BubbleService : Service() {
                 Toast.makeText(applicationContext, err, Toast.LENGTH_SHORT).show()
             }
         )
+    }
+
+    private fun listenForReadMore(senderQuery: String?, offset: Int) {
+        serviceScope.launch {
+            delay(2500L)
+            if (!HeadsetAudioHelper.hasAnyHeadsetMic(this@BubbleService)) return@launch
+            speechHelper.startListening(
+                onPartial = { },
+                onFinal = { reply ->
+                    val lower = reply.lowercase()
+                    if (lower.contains("yes") || lower.contains("more") || lower.contains("read")) {
+                        when (val res = actionExecutor.handleReadMessages(senderQuery, offset)) {
+                            is ActionResult.Success -> {
+                                voiceFeedback.speak(res.message)
+                                Toast.makeText(applicationContext, res.message, Toast.LENGTH_LONG).show()
+                                if (res.message.endsWith("Read more?")) {
+                                    listenForReadMore(senderQuery, offset + 3)
+                                }
+                            }
+                            is ActionResult.Failure -> voiceFeedback.speak(res.reason)
+                        }
+                    }
+                },
+                onError = { }
+            )
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -791,6 +911,33 @@ class BubbleService : Service() {
                     }
                     simRow.visibility = View.VISIBLE
                 }
+
+                is ExecutionOutcome.AsyncTask -> {
+                    statusText.text = outcome.initialMessage
+                    if (fromVoice || outcome.initialMessage == "This may take a few seconds") {
+                        voiceFeedback.speak(outcome.initialMessage)
+                    }
+                    serviceScope.launch {
+                        val res = outcome.run()
+                        val msg = when (res) {
+                            is ActionResult.Success -> {
+                                inputBox.setText("")
+                                res.message
+                            }
+                            is ActionResult.Failure -> res.reason
+                        }
+                        statusText.text = msg
+                        Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                        if (fromVoice) {
+                            val cmdLang = TeluguNormalizer.detectCommandLanguage(
+                                cmdText,
+                                SettingsStore.getCommandLanguage(this@BubbleService)
+                            )
+                            voiceFeedback.speak(msg, cmdLang)
+                        }
+                        historyRepository.record(cmdText, "PhoneControl", msg, 0L)
+                    }
+                }
             }
         }
 
@@ -842,7 +989,13 @@ class BubbleService : Service() {
                         routineRepository.createOrUpdateRoutine(rName, steps)
                         val msg = "Saved routine \"$rName\" (${steps.size} steps)"
                         statusText.text = msg
-                        if (fromVoice) voiceFeedback.speak(msg)
+                        if (fromVoice) {
+                            val cmdLang = TeluguNormalizer.detectCommandLanguage(
+                                cmdText,
+                                SettingsStore.getCommandLanguage(this@BubbleService)
+                            )
+                            voiceFeedback.speak(msg, cmdLang)
+                        }
                         inputBox.setText("")
                     }
                 } else {
@@ -894,7 +1047,13 @@ class BubbleService : Service() {
                         RoutineScheduler.scheduleDaily(applicationContext, updated, hour, min)
                         val msg = "Scheduled \"${routine.name}\" daily at %02d:%02d".format(hour, min)
                         statusText.text = msg
-                        if (fromVoice) voiceFeedback.speak(msg)
+                        if (fromVoice) {
+                            val cmdLang = TeluguNormalizer.detectCommandLanguage(
+                                cmdText,
+                                SettingsStore.getCommandLanguage(this@BubbleService)
+                            )
+                            voiceFeedback.speak(msg, cmdLang)
+                        }
                         inputBox.setText("")
                     }
                 }
@@ -1684,6 +1843,12 @@ class BubbleService : Service() {
                                         else if (res is ActionResult.Failure) stepError = res.reason
                                     } else {
                                         doneWithStep = true
+                                    }
+                                }
+                                is ExecutionOutcome.AsyncTask -> {
+                                    when (val res = outcome.run()) {
+                                        is ActionResult.Success -> doneWithStep = true
+                                        is ActionResult.Failure -> stepError = res.reason
                                     }
                                 }
                                 else -> stepError = "Needs manual selection"

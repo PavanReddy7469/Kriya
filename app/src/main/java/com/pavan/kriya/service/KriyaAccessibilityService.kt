@@ -346,6 +346,68 @@ class KriyaAccessibilityService : AccessibilityService() {
         return roots
     }
 
+    enum class SwitchToggleOutcome {
+        TAPPED,
+        ALREADY_SET,
+        NOT_FOUND
+    }
+
+    /**
+     * Finds a checkable toggle/switch matching any keyword (in itself or its row container)
+     * and taps it if its current checked state differs from [desiredState].
+     */
+    fun toggleSwitchByKeywords(keywords: List<String>, desiredState: Boolean): SwitchToggleOutcome {
+        val node = findSwitchNodeByKeywords(keywords) ?: return SwitchToggleOutcome.NOT_FOUND
+        if (node.isCheckable && node.isChecked == desiredState) {
+            return SwitchToggleOutcome.ALREADY_SET
+        }
+        return if (performClickOrParentClick(node)) {
+            SwitchToggleOutcome.TAPPED
+        } else {
+            SwitchToggleOutcome.NOT_FOUND
+        }
+    }
+
+    fun readSwitchStateByKeywords(keywords: List<String>): Boolean? {
+        val node = findSwitchNodeByKeywords(keywords) ?: return null
+        return if (node.isCheckable) node.isChecked else null
+    }
+
+    private fun findSwitchNodeByKeywords(keywords: List<String>): AccessibilityNodeInfo? {
+        val lowerKeywords = keywords.map { it.lowercase() }
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        windows?.forEach { w -> w.root?.let { roots.add(it) } }
+        rootInActiveWindow?.let { if (roots.none { r -> r == it }) roots.add(it) }
+
+        for (root in roots) {
+            // 1. Checkable node whose own text/desc matches
+            val direct = findNode(root) { n ->
+                n.isCheckable && nodeTextMatches(n, lowerKeywords)
+            }
+            if (direct != null) return direct
+
+            // 2. Label node matching keyword, then search its parent row for a checkable child
+            val labelNode = findNode(root) { n -> nodeTextMatches(n, lowerKeywords) }
+            if (labelNode != null) {
+                var parent = labelNode.parent
+                var depth = 0
+                while (parent != null && depth < 3) {
+                    val switchInRow = findNode(parent) { c -> c.isCheckable }
+                    if (switchInRow != null) return switchInRow
+                    parent = parent.parent
+                    depth++
+                }
+            }
+        }
+        return null
+    }
+
+    private fun nodeTextMatches(node: AccessibilityNodeInfo, lowerKeywords: List<String>): Boolean {
+        val t = node.text?.toString()?.lowercase().orEmpty()
+        val d = node.contentDescription?.toString()?.lowercase().orEmpty()
+        return lowerKeywords.any { kw -> t.contains(kw) || d.contains(kw) }
+    }
+
     private fun performClickOrParentClick(node: AccessibilityNodeInfo): Boolean {
         var current: AccessibilityNodeInfo? = node
         while (current != null) {

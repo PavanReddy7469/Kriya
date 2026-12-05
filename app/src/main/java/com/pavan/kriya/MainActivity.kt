@@ -77,6 +77,7 @@ import com.pavan.kriya.actions.ActionResult
 import com.pavan.kriya.actions.ChoiceOption
 import com.pavan.kriya.actions.ExecutionOutcome
 import com.pavan.kriya.actions.PendingConfirmation
+import com.pavan.kriya.actions.PhoneControlActions
 import com.pavan.kriya.actions.SimChoice
 import com.pavan.kriya.agent.LlmManager
 import com.pavan.kriya.agent.ModelStatus
@@ -90,6 +91,8 @@ import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
+import com.pavan.kriya.messages.MessageMemoryStore
+import com.pavan.kriya.parser.TeluguNormalizer
 import com.pavan.kriya.service.BubbleService
 import com.pavan.kriya.service.RoutineScheduler
 import com.pavan.kriya.ui.theme.KriyaTheme
@@ -101,6 +104,7 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TeluguNormalizer.init(applicationContext)
         setContent {
             KriyaTheme {
                 KriyaSetupScreen()
@@ -133,6 +137,13 @@ fun KriyaSetupScreen() {
     var bubbleOpacity by remember { mutableFloatStateOf(SettingsStore.getBubbleIdleOpacity(context)) }
     var speakResponses by remember { mutableStateOf(SettingsStore.isSpeakResponses(context)) }
     var voiceLanguage by remember { mutableStateOf(SettingsStore.getVoiceLanguage(context)) }
+    var commandLanguage by remember { mutableStateOf(SettingsStore.getCommandLanguage(context)) }
+    var spokenReplyLanguage by remember { mutableStateOf(SettingsStore.getSpokenReplyLanguage(context)) }
+    var readMessagesHeadsetOnly by remember { mutableStateOf(SettingsStore.isReadMessagesHeadsetOnly(context)) }
+    var msgWhatsApp by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "WhatsApp")) }
+    var msgWhatsAppBiz by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "WhatsApp Business")) }
+    var msgTelegram by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "Telegram")) }
+    var msgSms by remember { mutableStateOf(SettingsStore.isMessageAppEnabled(context, "Messages")) }
     var wakeWordEnabled by remember { mutableStateOf(SettingsStore.isWakeWordEnabled(context)) }
     var wakeWordOverBt by remember { mutableStateOf(SettingsStore.isWakeWordOverBluetooth(context)) }
     var listenHeadsetOnly by remember { mutableStateOf(SettingsStore.isListenHeadsetOnly(context)) }
@@ -158,6 +169,7 @@ fun KriyaSetupScreen() {
 
     var showSkillsDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
+    var showPhoneControlsDialog by remember { mutableStateOf(false) }
     var crashLogs by remember { mutableStateOf(CrashLogger.getRecentCrashes(context)) }
 
     val skillRepo = remember { SkillRepository(context.applicationContext) }
@@ -259,6 +271,15 @@ fun KriyaSetupScreen() {
                                     is ExecutionOutcome.NeedsConfirmation -> pendingConfirmation = next.pending
                                     is ExecutionOutcome.NeedsSimChoice -> pendingSimChoice = next.summary to next.options
                                     is ExecutionOutcome.NeedsChoice -> pendingChoice = next.summary to next.options
+                                    is ExecutionOutcome.AsyncTask -> {
+                                        commandFeedback = next.initialMessage
+                                        coroutineScope.launch {
+                                            commandFeedback = when (val res = next.run()) {
+                                                is ActionResult.Success -> res.message
+                                                is ActionResult.Failure -> res.reason
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         ) {
@@ -392,6 +413,78 @@ fun KriyaSetupScreen() {
                 TextButton(onClick = { showSkillsDialog = false }) {
                     Text("Close")
                 }
+            }
+        )
+    }
+
+    if (showPhoneControlsDialog) {
+        val controlGroups = listOf(
+            "Instant Hardware & Audio" to listOf(
+                "flashlight on / off",
+                "volume up / down / 60% / mute / unmute",
+                "ringer silent / vibrate / normal"
+            ),
+            "System Settings (needs Modify Settings)" to listOf(
+                "brightness 70% / up / down / auto",
+                "rotation lock on / off",
+                "screen timeout 1 minute / 30 seconds"
+            ),
+            "Do Not Disturb (needs DND Access)" to listOf(
+                "do not disturb on / off"
+            ),
+            "Panels & Verified Toggles (needs Accessibility)" to listOf(
+                "wifi on / off",
+                "bluetooth on / off",
+                "mobile data on / off",
+                "hotspot on / off",
+                "location on / off",
+                "dark mode on / off"
+            ),
+            "Status Questions (Toast & Speech)" to listOf(
+                "battery level",
+                "is wifi on?",
+                "what time is it",
+                "storage left"
+            )
+        )
+        AlertDialog(
+            onDismissRequest = { showPhoneControlsDialog = false },
+            title = { Text("Phone Controls (Phase 5.1)") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PermissionRow(
+                        title = "Modify System Settings",
+                        subtitle = "Brightness, rotation lock, screen timeout",
+                        granted = status.writeSettingsGranted,
+                        onGrantClick = { PhoneControlActions.openWriteSettings(context) }
+                    )
+                    PermissionRow(
+                        title = "Do Not Disturb Access",
+                        subtitle = "DND & Silent ringer mode",
+                        granted = status.dndAccessGranted,
+                        onGrantClick = { PhoneControlActions.openNotificationPolicySettings(context) }
+                    )
+                    PermissionRow(
+                        title = "Accessibility Service",
+                        subtitle = "Verified Wi-Fi/BT/Data/Hotspot/Location toggles",
+                        granted = status.accessibilityGranted,
+                        onGrantClick = {
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                    )
+                    controlGroups.forEach { (groupTitle, items) ->
+                        Text(groupTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        items.forEach { cmd ->
+                            Text("• $cmd", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPhoneControlsDialog = false }) { Text("Close") }
             }
         )
     }
@@ -713,6 +806,15 @@ fun KriyaSetupScreen() {
                 }
 
                 PermissionRow(
+                    title = "Notification Access (Messages)",
+                    subtitle = "Read & reply to WhatsApp, Telegram, and SMS notifications",
+                    granted = status.notificationAccessGranted,
+                    onGrantClick = {
+                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }
+                )
+
+                PermissionRow(
                     title = "Call Log & Call Control",
                     subtitle = "Smart redial and answer/end call commands",
                     granted = status.callLogGranted && status.answerCallsGranted,
@@ -773,6 +875,27 @@ fun KriyaSetupScreen() {
                         context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                     }
                 )
+
+                PermissionRow(
+                    title = "Modify System Settings",
+                    subtitle = "Brightness, rotation lock & screen timeout",
+                    granted = status.writeSettingsGranted,
+                    onGrantClick = { PhoneControlActions.openWriteSettings(context) }
+                )
+
+                PermissionRow(
+                    title = "Do Not Disturb Access",
+                    subtitle = "Toggle DND & Silent ringer mode",
+                    granted = status.dndAccessGranted,
+                    onGrantClick = { PhoneControlActions.openNotificationPolicySettings(context) }
+                )
+
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { showPhoneControlsDialog = true }
+                ) {
+                    Text("Phone Controls & Commands (Phase 5.1)")
+                }
 
                 Spacer(modifier = Modifier.height(4.dp))
 
@@ -977,6 +1100,15 @@ fun KriyaSetupScreen() {
                             }
                             is ExecutionOutcome.NeedsChoice -> {
                                 pendingChoice = outcome.summary to outcome.options
+                            }
+                            is ExecutionOutcome.AsyncTask -> {
+                                commandFeedback = outcome.initialMessage
+                                coroutineScope.launch {
+                                    commandFeedback = when (val res = outcome.run()) {
+                                        is ActionResult.Success -> res.message
+                                        is ActionResult.Failure -> res.reason
+                                    }
+                                }
                             }
                         }
                     },
@@ -1410,6 +1542,58 @@ fun KriyaSetupScreen() {
                         }
 
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Command language", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf("auto" to "Auto", "en" to "English", "te" to "Telugu").forEach { (code, label) ->
+                                    if (commandLanguage == code) {
+                                        Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                            Text(label)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                commandLanguage = code
+                                                SettingsStore.setCommandLanguage(context, code)
+                                            }
+                                        ) {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Spoken reply language", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf("auto" to "Auto", "en" to "English", "te" to "Telugu").forEach { (code, label) ->
+                                    if (spokenReplyLanguage == code) {
+                                        Button(modifier = Modifier.weight(1f), onClick = { }) {
+                                            Text(label)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                spokenReplyLanguage = code
+                                                SettingsStore.setSpokenReplyLanguage(context, code)
+                                            }
+                                        ) {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("Voice recognition language", style = MaterialTheme.typography.titleSmall)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1573,6 +1757,68 @@ fun KriyaSetupScreen() {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+
+                        Text("Messages by Voice (Phase 5.3)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Read messages only when headset connected", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Protects privacy in public",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = readMessagesHeadsetOnly,
+                                onCheckedChange = { checked ->
+                                    readMessagesHeadsetOnly = checked
+                                    SettingsStore.setReadMessagesHeadsetOnly(context, checked)
+                                }
+                            )
+                        }
+
+                        listOf(
+                            Triple("WhatsApp", msgWhatsApp) { v: Boolean -> msgWhatsApp = v },
+                            Triple("WhatsApp Business", msgWhatsAppBiz) { v: Boolean -> msgWhatsAppBiz = v },
+                            Triple("Telegram", msgTelegram) { v: Boolean -> msgTelegram = v },
+                            Triple("Messages", msgSms) { v: Boolean -> msgSms = v }
+                        ).forEach { (appLabel, enabled, setter) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Include $appLabel", style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = enabled,
+                                    onCheckedChange = { checked ->
+                                        setter(checked)
+                                        SettingsStore.setMessageAppEnabled(context, appLabel, checked)
+                                    }
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Banking/UPI/payment apps and 4–8 digit OTP codes are always excluded.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                MessageMemoryStore.clear()
+                                Toast.makeText(context, "Message memory cleared", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("Clear message memory")
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

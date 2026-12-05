@@ -3,6 +3,7 @@ package com.pavan.kriya.data
 import android.content.Context
 import android.provider.ContactsContract
 import android.util.Log
+import com.pavan.kriya.parser.TeluguNormalizer
 import kotlinx.coroutines.runBlocking
 
 data class ContactMatch(
@@ -56,6 +57,22 @@ class ContactResolver(private val context: Context) {
                 }
             }
             Log.i("Kriya", "Saved contact alias: \"$key\" -> \"$value\"")
+            val paired = TeluguNormalizer.mapContactAliasToEnglish(key)
+                ?: TeluguNormalizer.mapEnglishAliasToTelugu(key)
+            if (paired != null && !paired.equals(key, ignoreCase = true)) {
+                prefs.edit().putString(paired.lowercase(), value).apply()
+                runCatching {
+                    runBlocking {
+                        aliasDao.insert(
+                            ContactAliasEntity(
+                                nickname = paired.lowercase(),
+                                contactName = value,
+                                phoneNumber = phoneNumber
+                            )
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -88,8 +105,11 @@ class ContactResolver(private val context: Context) {
             return listOf(ContactMatch(roomAlias.contactName, roomAlias.phoneNumber))
         }
 
-        val aliased = resolveAlias(raw)
-        val candidates = listOf(aliased, raw).distinctBy { it.lowercase() }
+        val mappedEn = TeluguNormalizer.mapContactAliasToEnglish(raw)
+        val mappedTe = TeluguNormalizer.mapEnglishAliasToTelugu(raw)
+        val aliased = resolveAlias(mappedEn ?: raw)
+        val candidates = listOfNotNull(aliased, mappedEn?.let { resolveAlias(it) }, mappedEn, mappedTe, raw)
+            .distinctBy { it.lowercase() }
 
         val contacts = queryAllPhoneContacts()
         if (contacts.isEmpty()) return emptyList()
@@ -106,7 +126,11 @@ class ContactResolver(private val context: Context) {
             if (matched.isNotEmpty()) break
         }
 
-        return matched.distinctBy { it.phoneNumber.filter { ch -> ch.isDigit() }.takeLast(10) }
+        val deduped = matched.distinctBy { it.phoneNumber.filter { ch -> ch.isDigit() }.takeLast(10) }
+        if (deduped.size == 1 && TeluguNormalizer.containsTeluguScript(raw)) {
+            setAlias(raw, deduped.first().displayName, deduped.first().phoneNumber)
+        }
+        return deduped
     }
 
     fun getTopContacts(limit: Int = 6): List<ContactMatch> {

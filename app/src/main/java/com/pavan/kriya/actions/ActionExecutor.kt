@@ -1,14 +1,23 @@
 package com.pavan.kriya.actions
 
 import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import android.telephony.SubscriptionManager
 import android.util.Log
+import com.pavan.kriya.agent.TaskPlanner
 import com.pavan.kriya.data.AppResolver
 import com.pavan.kriya.data.ContactMatch
 import com.pavan.kriya.data.ContactResolver
+import com.pavan.kriya.data.PermissionHelper
+import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
+import com.pavan.kriya.messages.MessageMemoryStore
+import com.pavan.kriya.voice.HeadsetAudioHelper
+import com.pavan.kriya.parser.CallControlAction
 import com.pavan.kriya.parser.CommandParser
 import com.pavan.kriya.parser.ParsedCommand
+import com.pavan.kriya.parser.VolumeAction
 
 /**
  * Represents a sensitive action (calls, SMS, WhatsApp) awaiting explicit user confirmation.
@@ -38,6 +47,10 @@ sealed class ExecutionOutcome {
     data class NeedsChoice(
         val summary: String,
         val options: List<ChoiceOption>
+    ) : ExecutionOutcome()
+    data class AsyncTask(
+        val initialMessage: String,
+        val run: suspend () -> ActionResult
     ) : ExecutionOutcome()
 }
 
@@ -74,9 +87,109 @@ class ActionExecutor(private val context: Context) {
             }
 
             is ParsedCommand.CallControl -> {
-                ExecutionOutcome.Executed(
-                    IntentActions.performCallControl(context, cmd.action)
-                )
+                val res = IntentActions.performCallControl(context, cmd.action)
+                val finalRes = if (res is ActionResult.Failure &&
+                    (cmd.action == CallControlAction.MUTE || cmd.action == CallControlAction.UNMUTE)
+                ) {
+                    PhoneControlActions.controlVolume(
+                        context,
+                        if (cmd.action == CallControlAction.MUTE) VolumeAction.MUTE else VolumeAction.UNMUTE,
+                        null
+                    )
+                } else {
+                    res
+                }
+                ExecutionOutcome.Executed(finalRes)
+            }
+
+            is ParsedCommand.Flashlight -> {
+                ExecutionOutcome.Executed(PhoneControlActions.setFlashlight(context, cmd.on))
+            }
+
+            is ParsedCommand.Volume -> {
+                ExecutionOutcome.Executed(PhoneControlActions.controlVolume(context, cmd.action, cmd.percent))
+            }
+
+            is ParsedCommand.Ringer -> {
+                ExecutionOutcome.Executed(PhoneControlActions.setRingerMode(context, cmd.mode))
+            }
+
+            is ParsedCommand.Brightness -> {
+                ExecutionOutcome.Executed(PhoneControlActions.controlBrightness(context, cmd.action, cmd.percent))
+            }
+
+            is ParsedCommand.DoNotDisturb -> {
+                ExecutionOutcome.Executed(PhoneControlActions.setDoNotDisturb(context, cmd.on))
+            }
+
+            is ParsedCommand.RotationLock -> {
+                ExecutionOutcome.Executed(PhoneControlActions.setRotationLock(context, cmd.locked))
+            }
+
+            is ParsedCommand.ScreenTimeout -> {
+                ExecutionOutcome.Executed(PhoneControlActions.setScreenTimeout(context, cmd.seconds))
+            }
+
+            is ParsedCommand.StatusQuery -> {
+                ExecutionOutcome.Executed(PhoneControlActions.answerStatusQuery(context, cmd.type))
+            }
+
+            is ParsedCommand.PanelToggle -> {
+                val label = cmd.target.name.lowercase().replace('_', ' ')
+                ExecutionOutcome.AsyncTask(
+                    initialMessage = "Toggling $label ${if (cmd.on) "on" else "off"}…"
+                ) {
+                    PhoneControlActions.togglePanelAndVerify(context, cmd.target, cmd.on)
+                }
+            }
+
+            is ParsedCommand.DarkMode -> {
+                ExecutionOutcome.AsyncTask(
+                    initialMessage = "Switching dark mode ${if (cmd.on) "on" else "off"}…"
+                ) {
+                    PhoneControlActions.toggleDarkModeFallback(context, cmd.on)
+                }
+            }
+
+            is ParsedCommand.ReadMessages -> {
+                ExecutionOutcome.Executed(handleReadMessages(cmd.senderQuery))
+            }
+
+            is ParsedCommand.WhoMessaged -> {
+                ExecutionOutcome.Executed(handleWhoMessaged())
+            }
+
+            is ParsedCommand.ClearMessageMemory -> {
+                MessageMemoryStore.clear()
+                ExecutionOutcome.Executed(ActionResult.Success("Message memory cleared"))
+            }
+
+            is ParsedCommand.MarkMessagesRead -> {
+                val count = MessageMemoryStore.markAllAsRead(context)
+                ExecutionOutcome.Executed(ActionResult.Success("Marked $count message(s) as read"))
+            }
+
+            is ParsedCommand.ReplyMessage -> {
+                handleReplyMessage(cmd.senderQuery, cmd.replyText)
+            }
+
+            is ParsedCommand.SummarizeMessages -> {
+                val preCheck = checkMessageAccessAndHeadset()
+                if (preCheck != null) {
+                    ExecutionOutcome.Executed(preCheck)
+                } else {
+                    val msgs = MessageMemoryStore.getAll()
+                    if (msgs.isEmpty()) {
+                        ExecutionOutcome.Executed(ActionResult.Success("No new messages to summarize"))
+                    } else {
+                        ExecutionOutcome.AsyncTask("This may take a few seconds") {
+                            TaskPlanner(context).summarizeMessages(msgs).fold(
+                                onSuccess = { ActionResult.Success(it) },
+                                onFailure = { ActionResult.Failure(it.localizedMessage ?: "Summarization failed") }
+                            )
+                        }
+                    }
+                }
             }
 
             is ParsedCommand.Redial -> {
@@ -333,6 +446,104 @@ class ActionExecutor(private val context: Context) {
                         contact.displayName,
                         contact.phoneNumber,
                         subId
+                    )
+                }
+            )
+        )
+    }
+
+    private fun checkMessageAccessAndHeadset(): ActionResult.Failure? {
+        if (!PermissionHelper.isNotificationListenerEnabled(context)) {
+            context.startActivity(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return ActionResult.Failure("Grant Notification access for Kriya, then try again")
+        }
+        if (SettingsStore.isReadMessagesHeadsetOnly(context) &&
+            !HeadsetAudioHelper.hasAnyHeadsetMic(context)
+        ) {
+            return ActionResult.Failure("Connect a headset to read messages aloud")
+        }
+        return null
+    }
+
+    fun handleReadMessages(senderQuery: String?, offset: Int = 0): ActionResult {
+        checkMessageAccessAndHeadset()?.let { return it }
+        val all = if (senderQuery.isNullOrBlank()) {
+            MessageMemoryStore.getAll()
+        } else {
+            val resolvedAlias = contactResolver.resolveAlias(senderQuery)
+            val direct = MessageMemoryStore.findBySender(senderQuery)
+            if (direct.isNotEmpty()) direct else MessageMemoryStore.findBySender(resolvedAlias)
+        }
+        if (all.isEmpty()) {
+            val msg = if (senderQuery.isNullOrBlank()) "No new messages" else "No messages from $senderQuery"
+            return ActionResult.Success(msg)
+        }
+        val slice = all.drop(offset).take(3)
+        if (slice.isEmpty()) {
+            return ActionResult.Success("No more messages")
+        }
+        val spoken = slice.joinToString(". ") { "${it.sender} on ${it.appLabel}: ${it.text}" }
+        val hasMore = offset + slice.size < all.size
+        return ActionResult.Success(if (hasMore) "$spoken. Read more?" else spoken)
+    }
+
+    private fun handleWhoMessaged(): ActionResult {
+        checkMessageAccessAndHeadset()?.let { return it }
+        val all = MessageMemoryStore.getAll()
+        if (all.isEmpty()) return ActionResult.Success("No new messages")
+        val grouped = all.groupBy { it.sender }
+            .entries
+            .joinToString(", ") { (sender, list) ->
+                if (list.size > 1) "$sender (${list.size})" else sender
+            }
+        return ActionResult.Success("Messages from: $grouped")
+    }
+
+    private fun handleReplyMessage(senderQuery: String?, replyText: String): ExecutionOutcome {
+        val targetQuery = senderQuery ?: MessageMemoryStore.lastSenderForReply
+        if (targetQuery.isNullOrBlank()) {
+            return ExecutionOutcome.Executed(
+                ActionResult.Failure("Who should I reply to? Say e.g. \"reply okay to Ravi\"")
+            )
+        }
+
+        val notifItem = MessageMemoryStore.findBySender(targetQuery).firstOrNull()
+            ?: MessageMemoryStore.findBySender(contactResolver.resolveAlias(targetQuery)).firstOrNull()
+
+        if (notifItem != null && notifItem.replyIntent != null && notifItem.remoteInput != null) {
+            return ExecutionOutcome.NeedsConfirmation(
+                PendingConfirmation(
+                    summary = "Reply to ${notifItem.sender} on ${notifItem.appLabel}: \"$replyText\"?",
+                    execute = {
+                        if (MessageMemoryStore.sendInlineReply(context, notifItem, replyText)) {
+                            ActionResult.Success("Replied to ${notifItem.sender}")
+                        } else {
+                            ActionResult.Failure("Inline reply failed")
+                        }
+                    }
+                )
+            )
+        }
+
+        // Fall back to existing WhatsApp send flow
+        val contact = contactResolver.resolve(targetQuery)
+            ?: return ExecutionOutcome.Executed(
+                ActionResult.Failure("No active notification or contact found for \"$targetQuery\"")
+            )
+        return ExecutionOutcome.NeedsConfirmation(
+            PendingConfirmation(
+                summary = "Send WhatsApp to ${contact.displayName}: \"$replyText\"?",
+                execute = {
+                    IntentActions.openWhatsAppChat(
+                        context,
+                        contact.displayName,
+                        contact.phoneNumber,
+                        replyText,
+                        autoTapSend = true,
+                        useBusiness = false
                     )
                 }
             )
