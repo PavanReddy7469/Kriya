@@ -221,6 +221,8 @@ class CommandParserTest {
         assertEquals(ParsedCommand.SummarizeMessages, CommandParser.parse("summarize my messages"))
         assertEquals(ParsedCommand.ClearMessageMemory, CommandParser.parse("clear message memory"))
         assertEquals(ParsedCommand.MarkMessagesRead, CommandParser.parse("mark as read"))
+        assertEquals(ParsedCommand.PauseKriya, CommandParser.parse("pause kriya"))
+        assertEquals(ParsedCommand.ResumeKriya, CommandParser.parse("resume kriya"))
 
         assertTrue(com.pavan.kriya.messages.MessageMemoryStore.isSensitiveOrOtp("com.google.android.apps.nbu.paisa.user", "GPay", "Paid 100"))
         assertTrue(com.pavan.kriya.messages.MessageMemoryStore.isSensitiveOrOtp("com.google.android.apps.messaging", "HDFC Bank", "Your OTP is 482910"))

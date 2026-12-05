@@ -131,7 +131,9 @@ object SafetyGuardrails {
             is ParsedCommand.ReadMessages,
             is ParsedCommand.WhoMessaged,
             is ParsedCommand.SummarizeMessages,
-            is ParsedCommand.ClearMessageMemory -> RiskTier.LOW
+            is ParsedCommand.ClearMessageMemory,
+            is ParsedCommand.PauseKriya,
+            is ParsedCommand.ResumeKriya -> RiskTier.LOW
 
             is ParsedCommand.Unknown -> RiskTier.LOW
         }

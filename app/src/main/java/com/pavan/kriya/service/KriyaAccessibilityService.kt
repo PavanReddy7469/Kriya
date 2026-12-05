@@ -4,6 +4,12 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -13,7 +19,11 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import com.pavan.kriya.R
 import com.pavan.kriya.data.CrashLogger
+import com.pavan.kriya.data.SettingsStore
+import com.pavan.kriya.safety.SafetyGuardrails
 
 data class UiNodeInfo(
     val className: String,
@@ -52,6 +62,9 @@ class KriyaAccessibilityService : AccessibilityService() {
     @Volatile
     private var volDownDown = false
 
+    @Volatile
+    private var lastAutoPausePromptPkg: String? = null
+
     var onVolumeKillSwitch: (() -> Unit)? = null
 
     private val sendTimeoutRunnable = Runnable {
@@ -89,12 +102,30 @@ class KriyaAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Battery optimization: no-op immediately when no task/teach/send is active
-        if (!isRecordingTeach && !pendingSend) return
         if (event == null) return
 
         try {
             val pkg = event.packageName?.toString() ?: return
+
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                SettingsStore.isAutoPauseOnBlockedApp(this) &&
+                pkg != "com.pavan.kriya" &&
+                pkg != "com.android.systemui"
+            ) {
+                if (SafetyGuardrails.isBlockedApp(this, pkg) && lastAutoPausePromptPkg != pkg) {
+                    lastAutoPausePromptPkg = pkg
+                    val appLabel = runCatching {
+                        val ai = packageManager.getApplicationInfo(pkg, 0)
+                        packageManager.getApplicationLabel(ai).toString()
+                    }.getOrDefault(pkg.substringAfterLast('.'))
+                    showAutoPauseNotification(appLabel)
+                } else if (!SafetyGuardrails.isBlockedApp(this, pkg)) {
+                    lastAutoPausePromptPkg = null
+                }
+            }
+
+            // Battery optimization: no-op immediately when no task/teach/send is active
+            if (!isRecordingTeach && !pendingSend) return
 
             if (isRecordingTeach && pkg != "com.pavan.kriya" && pkg != "com.android.systemui") {
                 recordTeachEvent(event, pkg)
@@ -124,6 +155,33 @@ class KriyaAccessibilityService : AccessibilityService() {
     /**
      * Arms [pendingSend] for 8 seconds to tap WhatsApp's Send button after the chat opens.
      */
+    private fun showAutoPauseNotification(appLabel: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channelId = "kriya_auto_pause"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                NotificationChannel(channelId, "Kriya Auto-Pause", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+        val pauseIntent = PendingIntent.getService(
+            this,
+            51,
+            Intent(this, BubbleService::class.java).apply {
+                action = BubbleService.ACTION_PAUSE_KRIYA
+                putExtra(BubbleService.EXTRA_PAUSED_APP_NAME, appLabel)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(R.drawable.ic_kriya_bubble)
+            .setContentTitle("Pause Kriya for $appLabel?")
+            .setContentText("Tap Pause while using this sensitive app")
+            .addAction(0, "Pause", pauseIntent)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(3001, notif)
+    }
+
     fun requestWhatsAppSend(timeoutMs: Long = SEND_TIMEOUT_MS) {
         mainHandler.removeCallbacks(sendTimeoutRunnable)
         pendingSend = true

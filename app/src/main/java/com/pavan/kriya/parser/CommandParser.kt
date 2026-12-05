@@ -472,6 +472,12 @@ object CommandParser {
         if (lower == "mark as read" || lower == "mark messages as read" || lower == "mark all as read") {
             return ParsedCommand.MarkMessagesRead
         }
+        if (lower == "pause kriya" || lower == "pause accessibility") {
+            return ParsedCommand.PauseKriya
+        }
+        if (lower == "resume kriya" || lower == "resume accessibility" || lower == "unpause kriya") {
+            return ParsedCommand.ResumeKriya
+        }
         if (lower == "read my new messages" || lower == "read new messages" || lower == "read my messages" || lower == "read messages") {
             return ParsedCommand.ReadMessages(senderQuery = null)
         }

@@ -77,6 +77,16 @@ Requires **Notification Access** (never stores message text on disk or in logs; 
 - **Summarize** (on-device LLM on up to last 5 messages, max 300 chars each): `summarize my messages`
 - **Manage**: `mark as read`, `clear message memory`
 
+## Pause Kriya Mode (Banking & UPI Safety)
+To use banking/UPI apps that warn about active accessibility services without disguising or hiding the service:
+- **Commands**: `pause kriya` / `resume kriya`
+- **Quick access**: `"Pause Kriya"` Quick Settings tile, `"Pause Kriya"` / `"Resume Kriya"` notification action, and the Setup screen button.
+- **Auto-pause (optional)**: Enable `"Auto-pause on blocked apps"` in Settings to get a one-tap `"Pause Kriya for <app>?"` notification and `"Resume Kriya?"` reminder.
+- **One-time ADB grant** (allows instant Resume without opening Accessibility Settings):
+  ```powershell
+  adb shell pm grant com.pavan.kriya android.permission.WRITE_SECURE_SETTINGS
+  ```
+
 ## Project Structure
 ```text
 app/src/main/java/com/pavan/kriya/

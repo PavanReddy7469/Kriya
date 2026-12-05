@@ -1,6 +1,8 @@
 package com.pavan.kriya
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
@@ -103,6 +105,9 @@ import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.messages.MessageMemoryStore
 import com.pavan.kriya.parser.TeluguNormalizer
+import com.pavan.kriya.safety.KriyaAccessibilityState
+import com.pavan.kriya.safety.KriyaPauseManager
+import com.pavan.kriya.safety.PauseResumeOutcome
 import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.service.BubbleService
 import com.pavan.kriya.service.RoutineScheduler
@@ -160,6 +165,9 @@ fun KriyaSetupScreen() {
     var privacyUnlocked by remember { mutableStateOf(!SettingsStore.isPrivacyLockEnabled(context)) }
     var maxMsgsPerHour by remember { mutableIntStateOf(SettingsStore.getMaxMessagesPerHour(context)) }
     var maxCallsPerHour by remember { mutableIntStateOf(SettingsStore.getMaxCallsPerHour(context)) }
+    var autoPauseBlocked by remember { mutableStateOf(SettingsStore.isAutoPauseOnBlockedApp(context)) }
+    var kriyaPauseState by remember { mutableStateOf(KriyaPauseManager.getState(context)) }
+    var hasWriteSecure by remember { mutableStateOf(KriyaPauseManager.hasWriteSecureSettings(context)) }
     var wakeWordEnabled by remember { mutableStateOf(SettingsStore.isWakeWordEnabled(context)) }
     var wakeWordOverBt by remember { mutableStateOf(SettingsStore.isWakeWordOverBluetooth(context)) }
     var listenHeadsetOnly by remember { mutableStateOf(SettingsStore.isListenHeadsetOnly(context)) }
@@ -383,6 +391,8 @@ fun KriyaSetupScreen() {
                 activeAudioSourceLabel = HeadsetAudioHelper.getActiveSourceLabel(context)
                 bluetoothGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
                     ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                kriyaPauseState = KriyaPauseManager.getState(context)
+                hasWriteSecure = KriyaPauseManager.hasWriteSecureSettings(context)
                 activeSims = SimHelper.getActiveSims(context)
                 savedDefaultSimId = SimHelper.getSavedDefaultSimId(context)
                 savedDefaultCallSimId = SimHelper.getSavedDefaultCallSimId(context)
@@ -895,6 +905,12 @@ fun KriyaSetupScreen() {
             Triple("Microphone", "Offline voice commands via headset mic", status.recordAudioGranted to appDetailsIntent),
             Triple("Display Over Other Apps", "Shows the floating Kriya bubble & plan previews", status.overlayGranted to {
                 context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+            }),
+            Triple("Secure Settings (Pause/Resume)", "Allows Pause Kriya & Resume Kriya to toggle Accessibility cleanly for banking/UPI apps (grant via ADB)", hasWriteSecure to {
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("ADB Command", KriyaPauseManager.ADB_GRANT_CMD))
+                Toast.makeText(context, "Copied ADB command to clipboard", Toast.LENGTH_SHORT).show()
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             })
         )
         AlertDialog(
@@ -1352,6 +1368,68 @@ fun KriyaSetupScreen() {
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     }
                 )
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val stateLabel = when (kriyaPauseState) {
+                            KriyaAccessibilityState.ACTIVE -> "Active"
+                            KriyaAccessibilityState.PAUSED -> "Paused"
+                            KriyaAccessibilityState.NEEDS_PERMISSION -> "Needs permission"
+                        }
+                        Text(
+                            text = "Pause Kriya Mode: $stateLabel",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val outcome = if (kriyaPauseState == KriyaAccessibilityState.ACTIVE) {
+                                        KriyaPauseManager.pause(context)
+                                    } else {
+                                        KriyaPauseManager.resume(context)
+                                    }
+                                    val msg = when (outcome) {
+                                        is PauseResumeOutcome.Success -> outcome.message
+                                        is PauseResumeOutcome.NeedsPermission -> outcome.message
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    kriyaPauseState = KriyaPauseManager.getState(context)
+                                    status = PermissionHelper.getStatus(context)
+                                }
+                            ) {
+                                Text(if (kriyaPauseState == KriyaAccessibilityState.ACTIVE) "Pause Kriya" else "Resume Kriya")
+                            }
+                        }
+                        if (!hasWriteSecure) {
+                            Text(
+                                text = KriyaPauseManager.ADB_GRANT_CMD,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("ADB Command", KriyaPauseManager.ADB_GRANT_CMD))
+                                    Toast.makeText(context, "Copied ADB command", Toast.LENGTH_SHORT).show()
+                                }
+                            ) {
+                                Text("Copy ADB Command")
+                            }
+                        }
+                    }
+                }
 
                 PermissionRow(
                     title = "Battery Optimization",
@@ -2338,6 +2416,28 @@ fun KriyaSetupScreen() {
                         }
 
                         Text("Safety & Privacy (Phase 5.4)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto-pause on blocked apps", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Ask to pause Kriya when banking/UPI apps open",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = autoPauseBlocked,
+                                onCheckedChange = { checked ->
+                                    autoPauseBlocked = checked
+                                    SettingsStore.setAutoPauseOnBlockedApp(context, checked)
+                                }
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

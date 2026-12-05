@@ -62,6 +62,8 @@ import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.parser.CommandParser
 import com.pavan.kriya.parser.ParsedCommand
 import com.pavan.kriya.parser.TeluguNormalizer
+import com.pavan.kriya.safety.KriyaPauseManager
+import com.pavan.kriya.safety.PauseResumeOutcome
 import com.pavan.kriya.safety.RiskTier
 import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.voice.HeadsetAudioHelper
@@ -183,6 +185,28 @@ class BubbleService : Service() {
                 stopAgentLoop()
                 Toast.makeText(applicationContext, "Kriya stopped", Toast.LENGTH_SHORT).show()
             }
+            ACTION_PAUSE_KRIYA -> {
+                val appName = intent.getStringExtra(EXTRA_PAUSED_APP_NAME)
+                val res = KriyaPauseManager.pause(this)
+                val msg = (res as? PauseResumeOutcome.Success)?.message ?: "Kriya paused"
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
+                if (!appName.isNullOrBlank()) {
+                    showResumeReminderNotification(appName)
+                }
+            }
+            ACTION_RESUME_KRIYA -> {
+                val res = KriyaPauseManager.resume(this)
+                val msg = when (res) {
+                    is PauseResumeOutcome.Success -> res.message
+                    is PauseResumeOutcome.NeedsPermission -> res.message
+                }
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+                getSystemService(NotificationManager::class.java)?.apply {
+                    cancel(3002)
+                    notify(NOTIFICATION_ID, buildNotification())
+                }
+            }
             ACTION_OPEN_COMMAND_BOX -> {
                 SettingsStore.setBubbleHiddenUntilMs(this, 0L)
                 if (bubbleView == null && Settings.canDrawOverlays(this)) {
@@ -268,6 +292,10 @@ class BubbleService : Service() {
                                     phase1 is ParsedCommand.StatusQuery ||
                                     phase1 is ParsedCommand.ReadMessages ||
                                     phase1 is ParsedCommand.WhoMessaged
+                                if (phase1 is ParsedCommand.PauseKriya || phase1 is ParsedCommand.ResumeKriya) {
+                                    getSystemService(NotificationManager::class.java)
+                                        ?.notify(NOTIFICATION_ID, buildNotification())
+                                }
                                 if (shouldSpeak) {
                                     val cmdLang = TeluguNormalizer.detectCommandLanguage(
                                         cmdText,
@@ -298,7 +326,10 @@ class BubbleService : Service() {
                                     phase1 is ParsedCommand.ReadMessages ||
                                     phase1 is ParsedCommand.WhoMessaged ||
                                     phase1 is ParsedCommand.SummarizeMessages ||
-                                    phase1 is ParsedCommand.ReplyMessage
+                                    phase1 is ParsedCommand.ReplyMessage ||
+                                    phase1 is ParsedCommand.PanelToggle ||
+                                    phase1 is ParsedCommand.DarkMode ||
+                                    phase1 is ParsedCommand.ResumeKriya
                                 ) {
                                     Toast.makeText(applicationContext, res.reason, Toast.LENGTH_LONG).show()
                                     if (lastCommandWasVoice) voiceFeedback.speak(res.reason)
@@ -1358,6 +1389,12 @@ class BubbleService : Service() {
         useLlm: Boolean = task.contains(";").not(),
         usedVoice: Boolean = false
     ) {
+        if (SettingsStore.isKriyaPaused(this)) {
+            val pausedMsg = "Kriya is paused. Say resume Kriya"
+            Toast.makeText(applicationContext, pausedMsg, Toast.LENGTH_LONG).show()
+            if (usedVoice) voiceFeedback.speak(pausedMsg)
+            return
+        }
         if (activeAgentJob?.isActive == true) {
             Toast.makeText(applicationContext, "Kriya is busy", Toast.LENGTH_SHORT).show()
             return
@@ -2155,16 +2192,45 @@ class BubbleService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
+        val isPaused = SettingsStore.isKriyaPaused(this)
+        val pauseResumeIntent = PendingIntent.getService(
+            this,
+            5,
+            Intent(this, BubbleService::class.java).apply {
+                action = if (isPaused) ACTION_RESUME_KRIYA else ACTION_PAUSE_KRIYA
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_kriya_bubble)
-            .setContentTitle(getString(R.string.bubble_notification_title))
+            .setContentTitle(if (isPaused) "Kriya is paused" else getString(R.string.bubble_notification_title))
             .setContentText(getString(R.string.bubble_notification_text))
             .setContentIntent(openBoxIntent)
             .addAction(askAction)
+            .addAction(0, if (isPaused) "Resume Kriya" else "Pause Kriya", pauseResumeIntent)
             .addAction(0, "Stop Kriya", killIntent)
             .addAction(0, "Stop Bubble", stopIntent)
             .setOngoing(true)
             .build()
+    }
+
+    private fun showResumeReminderNotification(appLabel: String) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val resumeIntent = PendingIntent.getService(
+            this,
+            6,
+            Intent(this, BubbleService::class.java).apply { action = ACTION_RESUME_KRIYA },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_kriya_bubble)
+            .setContentTitle("Resume Kriya?")
+            .setContentText("Paused for $appLabel. Tap Resume when done.")
+            .addAction(0, "Resume Kriya", resumeIntent)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(3002, notif)
     }
 
     private fun dp(value: Int): Int {
@@ -2181,6 +2247,9 @@ class BubbleService : Service() {
         private const val KEY_TEXT_REPLY = "key_kriya_text_reply"
         const val ACTION_STOP = "com.pavan.kriya.ACTION_STOP_BUBBLE"
         const val ACTION_KILL_SWITCH = "com.pavan.kriya.ACTION_KILL_SWITCH"
+        const val ACTION_PAUSE_KRIYA = "com.pavan.kriya.ACTION_PAUSE_KRIYA"
+        const val ACTION_RESUME_KRIYA = "com.pavan.kriya.ACTION_RESUME_KRIYA"
+        const val EXTRA_PAUSED_APP_NAME = "extra_paused_app_name"
         const val ACTION_OPEN_COMMAND_BOX = "com.pavan.kriya.ACTION_OPEN_COMMAND_BOX"
         const val ACTION_ASK_KRIYA = "com.pavan.kriya.ACTION_ASK_KRIYA"
         const val ACTION_RUN_TASK = "com.pavan.kriya.ACTION_RUN_TASK"

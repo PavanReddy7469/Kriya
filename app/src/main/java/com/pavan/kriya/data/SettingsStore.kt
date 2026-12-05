@@ -33,6 +33,8 @@ object SettingsStore {
     private const val KEY_MAX_MSGS_PER_HOUR = "max_msgs_per_hour"
     private const val KEY_MAX_CALLS_PER_HOUR = "max_calls_per_hour"
     private const val KEY_PRIVACY_LOCK_ENABLED = "privacy_lock_enabled"
+    private const val KEY_KRIYA_PAUSED = "kriya_paused"
+    private const val KEY_AUTO_PAUSE_BLOCKED = "auto_pause_blocked_app"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -213,5 +215,19 @@ object SettingsStore {
 
     fun setPrivacyLockEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PRIVACY_LOCK_ENABLED, enabled).apply()
+    }
+
+    fun isKriyaPaused(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_KRIYA_PAUSED, false)
+
+    fun setKriyaPaused(context: Context, paused: Boolean) {
+        prefs(context).edit().putBoolean(KEY_KRIYA_PAUSED, paused).apply()
+    }
+
+    fun isAutoPauseOnBlockedApp(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_PAUSE_BLOCKED, false)
+
+    fun setAutoPauseOnBlockedApp(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_PAUSE_BLOCKED, enabled).apply()
     }
 }

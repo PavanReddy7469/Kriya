@@ -13,6 +13,8 @@ import com.pavan.kriya.data.PermissionHelper
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.messages.MessageMemoryStore
+import com.pavan.kriya.safety.KriyaPauseManager
+import com.pavan.kriya.safety.PauseResumeOutcome
 import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.parser.CallControlAction
@@ -136,6 +138,11 @@ class ActionExecutor(private val context: Context) {
             }
 
             is ParsedCommand.PanelToggle -> {
+                if (SettingsStore.isKriyaPaused(context)) {
+                    return ExecutionOutcome.Executed(
+                        ActionResult.Failure("Kriya is paused. Say resume Kriya")
+                    )
+                }
                 val label = cmd.target.name.lowercase().replace('_', ' ')
                 ExecutionOutcome.AsyncTask(
                     initialMessage = "Toggling $label ${if (cmd.on) "on" else "off"}…"
@@ -145,11 +152,36 @@ class ActionExecutor(private val context: Context) {
             }
 
             is ParsedCommand.DarkMode -> {
+                if (SettingsStore.isKriyaPaused(context)) {
+                    return ExecutionOutcome.Executed(
+                        ActionResult.Failure("Kriya is paused. Say resume Kriya")
+                    )
+                }
                 ExecutionOutcome.AsyncTask(
                     initialMessage = "Switching dark mode ${if (cmd.on) "on" else "off"}…"
                 ) {
                     PhoneControlActions.toggleDarkModeFallback(context, cmd.on)
                 }
+            }
+
+            is ParsedCommand.PauseKriya -> {
+                val res = KriyaPauseManager.pause(context)
+                ExecutionOutcome.Executed(
+                    when (res) {
+                        is PauseResumeOutcome.Success -> ActionResult.Success(res.message)
+                        is PauseResumeOutcome.NeedsPermission -> ActionResult.Failure(res.message)
+                    }
+                )
+            }
+
+            is ParsedCommand.ResumeKriya -> {
+                val res = KriyaPauseManager.resume(context)
+                ExecutionOutcome.Executed(
+                    when (res) {
+                        is PauseResumeOutcome.Success -> ActionResult.Success(res.message)
+                        is PauseResumeOutcome.NeedsPermission -> ActionResult.Failure(res.message)
+                    }
+                )
             }
 
             is ParsedCommand.ReadMessages -> {

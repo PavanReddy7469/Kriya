@@ -151,6 +151,10 @@ sealed class ParsedCommand {
 
     data object MarkMessagesRead : ParsedCommand()
 
+    data object PauseKriya : ParsedCommand()
+
+    data object ResumeKriya : ParsedCommand()
+
     data class Unknown(
         val rawText: String
     ) : ParsedCommand()
