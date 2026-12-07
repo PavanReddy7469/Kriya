@@ -35,6 +35,13 @@ object SettingsStore {
     private const val KEY_PRIVACY_LOCK_ENABLED = "privacy_lock_enabled"
     private const val KEY_KRIYA_PAUSED = "kriya_paused"
     private const val KEY_AUTO_PAUSE_BLOCKED = "auto_pause_blocked_app"
+    private const val KEY_AUTOMATIONS_PAUSED = "automations_global_paused"
+    private const val KEY_SUGGESTIONS_ENABLED = "suggestions_enabled"
+    private const val KEY_LAST_SUGGESTION_DAY = "last_suggestion_day"
+    private const val KEY_STAT_HOME_TASKS = "stat_home_tasks"
+    private const val KEY_STAT_HOME_TAPS = "stat_home_taps"
+    private const val KEY_STAT_BG_TASKS = "stat_bg_tasks"
+    private const val KEY_STAT_SUGGESTIONS_ACCEPTED = "stat_suggestions_accepted"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -230,4 +237,61 @@ object SettingsStore {
     fun setAutoPauseOnBlockedApp(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_AUTO_PAUSE_BLOCKED, enabled).apply()
     }
+
+    fun isAutomationsGlobalPaused(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTOMATIONS_PAUSED, false)
+
+    fun setAutomationsGlobalPaused(context: Context, paused: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTOMATIONS_PAUSED, paused).apply()
+    }
+
+    fun isSuggestionsEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SUGGESTIONS_ENABLED, true)
+
+    fun setSuggestionsEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SUGGESTIONS_ENABLED, enabled).apply()
+    }
+
+    fun getLastSuggestionShownDay(context: Context): Int =
+        prefs(context).getInt(KEY_LAST_SUGGESTION_DAY, 0)
+
+    fun setLastSuggestionShownDay(context: Context, dayKey: Int) {
+        prefs(context).edit().putInt(KEY_LAST_SUGGESTION_DAY, dayKey).apply()
+    }
+
+    fun recordHomeTaskStat(context: Context, taps: Int) {
+        val p = prefs(context)
+        val tasks = p.getInt(KEY_STAT_HOME_TASKS, 0) + 1
+        val totalTaps = p.getInt(KEY_STAT_HOME_TAPS, 0) + taps
+        p.edit().putInt(KEY_STAT_HOME_TASKS, tasks).putInt(KEY_STAT_HOME_TAPS, totalTaps).apply()
+    }
+
+    fun recordBackgroundTaskStat(context: Context) {
+        val p = prefs(context)
+        p.edit().putInt(KEY_STAT_BG_TASKS, p.getInt(KEY_STAT_BG_TASKS, 0) + 1).apply()
+    }
+
+    fun incrementSuggestionsAccepted(context: Context) {
+        val p = prefs(context)
+        p.edit().putInt(KEY_STAT_SUGGESTIONS_ACCEPTED, p.getInt(KEY_STAT_SUGGESTIONS_ACCEPTED, 0) + 1).apply()
+    }
+
+    fun getAverageHomeTaps(context: Context): Double {
+        val p = prefs(context)
+        val tasks = p.getInt(KEY_STAT_HOME_TASKS, 0)
+        if (tasks == 0) return 0.0
+        return p.getInt(KEY_STAT_HOME_TAPS, 0).toDouble() / tasks.toDouble()
+    }
+
+    fun getNoAppOpenPercent(context: Context): Int {
+        val p = prefs(context)
+        val home = p.getInt(KEY_STAT_HOME_TASKS, 0)
+        val bg = p.getInt(KEY_STAT_BG_TASKS, 0)
+        val total = home + bg
+        if (total == 0) return 0
+        return ((bg * 100.0) / total).toInt()
+    }
+
+    fun getSuggestionsAccepted(context: Context): Int =
+        prefs(context).getInt(KEY_STAT_SUGGESTIONS_ACCEPTED, 0)
 }

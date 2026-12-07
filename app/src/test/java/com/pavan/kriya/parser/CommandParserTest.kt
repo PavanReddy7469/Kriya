@@ -224,6 +224,13 @@ class CommandParserTest {
         assertEquals(ParsedCommand.PauseKriya, CommandParser.parse("pause kriya"))
         assertEquals(ParsedCommand.ResumeKriya, CommandParser.parse("resume kriya"))
 
+        ConversationContext.update("call Ravi", ParsedCommand.CallContact("Ravi"))
+        assertEquals("whatsapp Ravi I'm late", ConversationContext.resolveFollowUp("message him I'm late"))
+        assertEquals("volume up", ConversationContext.resolveFollowUp("a bit louder"))
+        ConversationContext.update("search lo-fi on youtube", ParsedCommand.Unknown("search lo-fi on youtube"))
+        assertEquals("search lo-fi on Spotify", ConversationContext.resolveFollowUp("do the same on Spotify"))
+        ConversationContext.clear()
+
         assertTrue(com.pavan.kriya.messages.MessageMemoryStore.isSensitiveOrOtp("com.google.android.apps.nbu.paisa.user", "GPay", "Paid 100"))
         assertTrue(com.pavan.kriya.messages.MessageMemoryStore.isSensitiveOrOtp("com.google.android.apps.messaging", "HDFC Bank", "Your OTP is 482910"))
         assertTrue(!com.pavan.kriya.messages.MessageMemoryStore.isSensitiveOrOtp("com.whatsapp", "Ravi", "Hey, coming for lunch?"))

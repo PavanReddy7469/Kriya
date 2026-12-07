@@ -39,6 +39,12 @@ class BootReceiver : BroadcastReceiver() {
         if (SettingsStore.isWakeWordEnabled(context)) {
             postStartListeningNotification(context)
         }
+
+        com.pavan.kriya.data.AutomationRunner.onTrigger(
+            context,
+            com.pavan.kriya.data.TriggerType.SCREEN_ON,
+            "boot"
+        )
     }
 
     private fun postStartListeningNotification(context: Context) {

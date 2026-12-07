@@ -101,7 +101,14 @@ fun HomeScreen(
     onRunRoutine: (RoutineEntity) -> Unit,
     recentTasks: List<TaskHistoryEntity>,
     onRunRecent: (TaskHistoryEntity) -> Unit,
+    onOpenActivity: () -> Unit = {},
     feedbackText: String?,
+    clarificationSummary: String? = null,
+    clarificationChips: List<Pair<String, () -> Unit>> = emptyList(),
+    suggestionPrompt: String? = null,
+    onAcceptSuggestion: () -> Unit = {},
+    onDismissSuggestionNow: () -> Unit = {},
+    onDismissSuggestionForever: () -> Unit = {},
     showConfetti: Boolean,
     onConfettiFinished: () -> Unit,
     modifier: Modifier = Modifier
@@ -264,6 +271,30 @@ fun HomeScreen(
                 }
             }
 
+            // Attention banner when setup needs attention
+            if (statusLabel != "Ready" && statusLabel != "Paused") {
+                GlassCard(
+                    cornerRadius = KriyaDimens.ChipRadius,
+                    reduceAnimations = reduceAnimations,
+                    onClick = onOpenSetup,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = KriyaDimens.ScreenMargin)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = KriyaColors.Amber)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Setup needs attention", style = MaterialTheme.typography.titleSmall, color = KriyaColors.Amber)
+                            Text("Tap to review permissions & AI model status", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+
             // 2. Orb (168dp) + state label + headset chip
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -409,7 +440,61 @@ fun HomeScreen(
                         .fillMaxWidth()
                         .padding(horizontal = KriyaDimens.ScreenMargin)
                 ) {
-                    Text(msg, style = MaterialTheme.typography.bodyMedium, color = KriyaColors.Cyan)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Kriya says", style = MaterialTheme.typography.labelMedium, color = KriyaColors.Cyan)
+                        Text(msg, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
+            if (!clarificationSummary.isNullOrBlank() && clarificationChips.isNotEmpty()) {
+                GlassCard(
+                    cornerRadius = KriyaDimens.ChipRadius,
+                    reduceAnimations = reduceAnimations,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = KriyaDimens.ScreenMargin)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Kriya asks", style = MaterialTheme.typography.labelMedium, color = KriyaColors.Amber)
+                        Text(clarificationSummary, style = MaterialTheme.typography.bodyMedium)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(clarificationChips, key = { it.first }) { (label, onPick) ->
+                                Surface(
+                                    shape = RoundedCornerShape(KriyaDimens.ChipRadius),
+                                    color = KriyaColors.Indigo.copy(alpha = 0.22f),
+                                    modifier = Modifier
+                                        .height(40.dp)
+                                        .clip(RoundedCornerShape(KriyaDimens.ChipRadius))
+                                        .clickable { onPick() }
+                                ) {
+                                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                                        SingleLineLabel(label, style = MaterialTheme.typography.labelLarge)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!suggestionPrompt.isNullOrBlank() && clarificationSummary.isNullOrBlank()) {
+                GlassCard(
+                    cornerRadius = KriyaDimens.ChipRadius,
+                    reduceAnimations = reduceAnimations,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = KriyaDimens.ScreenMargin)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Suggestion", style = MaterialTheme.typography.labelMedium, color = KriyaColors.Cyan)
+                        Text(suggestionPrompt, style = MaterialTheme.typography.bodyMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = onAcceptSuggestion) { Text("Accept") }
+                            TextButton(onClick = onDismissSuggestionNow) { Text("Not now") }
+                            TextButton(onClick = onDismissSuggestionForever) { Text("Never") }
+                        }
+                    }
                 }
             }
 
@@ -585,7 +670,16 @@ fun HomeScreen(
                     .padding(horizontal = KriyaDimens.ScreenMargin),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(strings.recentTitle, style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(strings.recentTitle, style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onOpenActivity, modifier = Modifier.sizeIn(minHeight = KriyaDimens.MinTouchTarget)) {
+                        SingleLineLabel("Activity", color = KriyaColors.Cyan)
+                    }
+                }
                 if (recentTasks.isEmpty()) {
                     GlassCard(reduceAnimations = reduceAnimations, modifier = Modifier.fillMaxWidth()) {
                         Text(

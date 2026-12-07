@@ -4,8 +4,7 @@ import java.util.Calendar
 
 data class UiStrings(
     val navHome: String,
-    val navRoutines: String,
-    val navSkills: String,
+    val navAutomations: String,
     val navMemory: String,
     val navSettings: String,
     val recentTitle: String,
@@ -50,8 +49,7 @@ data class UiStrings(
 
         val ENGLISH = UiStrings(
             navHome = "Home",
-            navRoutines = "Routines",
-            navSkills = "Skills",
+            navAutomations = "Automations",
             navMemory = "Memory",
             navSettings = "Settings",
             recentTitle = "Recent",
@@ -72,8 +70,7 @@ data class UiStrings(
 
         val TELUGU = UiStrings(
             navHome = "హోమ్",
-            navRoutines = "రొటీన్లు",
-            navSkills = "స్కిల్స్",
+            navAutomations = "ఆటోమేషన్లు",
             navMemory = "మెమరీ",
             navSettings = "సెట్టింగ్స్",
             recentTitle = "ఇటీవలి పనులు",

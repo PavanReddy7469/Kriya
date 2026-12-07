@@ -105,6 +105,12 @@ import com.pavan.kriya.actions.PhoneControlActions
 import com.pavan.kriya.actions.SimChoice
 import com.pavan.kriya.agent.LlmManager
 import com.pavan.kriya.agent.ModelStatus
+import com.pavan.kriya.data.ActivityRecord
+import com.pavan.kriya.data.ActivityStep
+import com.pavan.kriya.data.ActivityTracker
+import com.pavan.kriya.data.AutomationEntity
+import com.pavan.kriya.data.AutomationRepository
+import com.pavan.kriya.data.AutomationRunner
 import com.pavan.kriya.data.BackupRestoreManager
 import com.pavan.kriya.data.CheckStatus
 import com.pavan.kriya.data.CrashLogger
@@ -121,7 +127,11 @@ import com.pavan.kriya.data.SelfTestRunner
 import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SimHelper
 import com.pavan.kriya.data.SkillRepository
+import com.pavan.kriya.data.StatsTracker
+import com.pavan.kriya.data.SuggestionRepository
 import com.pavan.kriya.data.TaskHistoryRepository
+import com.pavan.kriya.data.TaskPatternEntity
+import com.pavan.kriya.data.TriggerType
 import com.pavan.kriya.messages.MessageMemoryStore
 import com.pavan.kriya.parser.TeluguNormalizer
 import com.pavan.kriya.safety.KriyaAccessibilityState
@@ -133,6 +143,7 @@ import com.pavan.kriya.service.RoutineScheduler
 import com.pavan.kriya.ui.UiPrefs
 import com.pavan.kriya.ui.UiStrings
 import com.pavan.kriya.ui.components.OrbState
+import com.pavan.kriya.ui.screens.AutomationBuilderDialog
 import com.pavan.kriya.ui.screens.FriendlyEmptyState
 import com.pavan.kriya.ui.screens.HomeScreen
 import com.pavan.kriya.ui.screens.OnboardingScreen
@@ -255,6 +266,7 @@ fun KriyaSetupScreen(
     var showDryRunDialog by remember { mutableStateOf(false) }
     var showSetupStatusDialog by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
+    var showAdvancedDialog by remember { mutableStateOf(false) }
     var selfTestChecks by remember { mutableStateOf<List<SelfTestCheck>>(emptyList()) }
     var isRunningSelfTest by remember { mutableStateOf(false) }
     var dryRunResults by remember { mutableStateOf<List<DryRunCaseResult>>(emptyList()) }
@@ -290,6 +302,7 @@ fun KriyaSetupScreen(
     val savedSkills by skillRepo.observeAll().collectAsState(initial = emptyList())
     val safetyLogRepo = remember { SafetyLogRepository(context.applicationContext) }
     val safetyLogs by safetyLogRepo.observeAll().collectAsState(initial = emptyList())
+    val activityRecords by ActivityTracker.records.collectAsState()
 
     val hasInternetPermission = remember {
         runCatching {
@@ -364,11 +377,21 @@ fun KriyaSetupScreen(
     val aliases by memoryRepo.observeAliases().collectAsState(initial = emptyList())
     val routineRepo = remember { RoutineRepository(context.applicationContext) }
     val routines by routineRepo.observeAll().collectAsState(initial = emptyList())
+    val automationRepo = remember { AutomationRepository(context.applicationContext) }
+    val automations by automationRepo.observeAll().collectAsState(initial = emptyList())
+    val suggestionRepo = remember { SuggestionRepository(context.applicationContext) }
 
     var editingRoutine by remember { mutableStateOf<RoutineEntity?>(null) }
+    var editingAutomation by remember { mutableStateOf<AutomationEntity?>(null) }
+    var showAutomationBuilder by remember { mutableStateOf(false) }
+    var automationsGlobalPaused by remember { mutableStateOf(SettingsStore.isAutomationsGlobalPaused(context)) }
+    var suggestionsEnabled by remember { mutableStateOf(SettingsStore.isSuggestionsEnabled(context)) }
+    var pendingSuggestion by remember { mutableStateOf<TaskPatternEntity?>(null) }
+    var showStatsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         routineRepo.ensureStarterRoutines()
+        pendingSuggestion = suggestionRepo.getPendingSuggestion()
     }
 
     val modelPickerLauncher = rememberLauncherForActivityResult(
@@ -1367,34 +1390,202 @@ fun KriyaSetupScreen(
         return
     }
 
-    if (showHistoryDialog) {
+    if (showAdvancedDialog) {
         AlertDialog(
-            onDismissRequest = { showHistoryDialog = false },
-            title = { Text("${strings.historyTitle} (${historyItems.size})") },
+            onDismissRequest = { showAdvancedDialog = false },
+            title = { Text("Advanced & Diagnostics") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (historyItems.isEmpty()) {
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { showAdvancedDialog = false; showWizardDialog = true }) { Text("First-Run Wizard") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        showAdvancedDialog = false
+                        showSelfTestDialog = true
+                        if (selfTestChecks.isEmpty() && !isRunningSelfTest) {
+                            isRunningSelfTest = true
+                            coroutineScope.launch {
+                                selfTestChecks = SelfTestRunner.runAllChecks(context)
+                                isRunningSelfTest = false
+                            }
+                        }
+                    }) { Text("Self-Test") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        showAdvancedDialog = false
+                        dryRunResults = SelfTestRunner.runDryRunParserSuite()
+                        showDryRunDialog = true
+                    }) { Text("Dry-Run Parser Tests") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { showAdvancedDialog = false; showPermissionsAuditDialog = true }) { Text("Permissions Audit") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { showAdvancedDialog = false; showPhoneControlsDialog = true }) { Text("Phone Controls List") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { showAdvancedDialog = false; showStatsDialog = true }) { Text("Stats & Success Metrics") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { showAdvancedDialog = false; showCrashLogsDialog = true }) { Text("Crash Log (${crashLogs.size})") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        val snapshot = com.pavan.kriya.agent.ScreenReader.dumpToLogcat(com.pavan.kriya.service.KriyaAccessibilityService.instance)
+                        Toast.makeText(context, "Dumped ${snapshot.nodes.size} nodes to Logcat", Toast.LENGTH_SHORT).show()
+                    }) { Text("Dump Screen to Logcat") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAdvancedDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showStatsDialog) {
+        val avgTaps = StatsTracker.getAverageHomeTaps(context)
+        val noAppPct = StatsTracker.getNoAppOpenPercent(context)
+        val runningAutos = automations.count { it.enabled }
+        val acceptedSug = StatsTracker.getSuggestionsAccepted(context)
+        AlertDialog(
+            onDismissRequest = { showStatsDialog = false },
+            title = { Text("Kriya Stats") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("• Avg taps from Home to completed task: ${String.format("%.1f", avgTaps)}")
+                    Text("• Tasks completed without opening app: $noAppPct%")
+                    Text("• Automations running: $runningAutos")
+                    Text("• Suggestions accepted: $acceptedSug")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showStatsDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showAutomationBuilder) {
+        AutomationBuilderDialog(
+            initial = editingAutomation,
+            onDismiss = {
+                showAutomationBuilder = false
+                editingAutomation = null
+            },
+            onSave = { entity ->
+                coroutineScope.launch {
+                    automationRepo.save(entity)
+                    showAutomationBuilder = false
+                    editingAutomation = null
+                    Toast.makeText(context, "Automation saved", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onTestNow = { entity ->
+                coroutineScope.launch {
+                    AutomationRunner.testNow(context, entity)
+                    Toast.makeText(context, "Tested: ${entity.actionCommand}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+
+    if (showHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            title = { Text("Activity (${activityRecords.size})") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (activityRecords.isEmpty() && historyItems.isEmpty()) {
                         Text(strings.emptyHistory)
                     } else {
-                        historyItems.take(30).forEach { item ->
-                            SwipeableListItemCard(
-                                icon = Icons.Default.List,
-                                title = item.taskText,
-                                subtitle = "${item.outcome} â€¢ ${item.timeTakenMs}ms",
-                                reduceAnimations = reduceAnimations,
-                                onClick = {
-                                    val runIntent = Intent(context, BubbleService::class.java).apply {
-                                        action = BubbleService.ACTION_RUN_TASK
-                                        putExtra(BubbleService.EXTRA_TASK_TEXT, item.taskText)
+                        activityRecords.forEach { rec ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "${if (rec.succeeded) "✓" else "✕"} ${rec.understood}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (rec.succeeded) KriyaColors.Green else KriyaColors.Amber
+                                    )
+                                    rec.steps.forEach { st ->
+                                        Text(
+                                            text = "  ${if (st.ok) "✓" else "✕"} ${st.label}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
                                     }
-                                    ContextCompat.startForegroundService(context, runIntent)
-                                    showHistoryDialog = false
-                                },
-                                onDelete = {}
-                            )
+                                    Text(
+                                        text = "${rec.result} • ${rec.timeTakenMs}ms",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    rec.failedStepPlain?.let { failMsg ->
+                                        Text("Failed at: $failMsg", style = MaterialTheme.typography.bodySmall, color = KriyaColors.Red)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                val runIntent = Intent(context, BubbleService::class.java).apply {
+                                                    action = BubbleService.ACTION_RUN_TASK
+                                                    putExtra(BubbleService.EXTRA_TASK_TEXT, rec.taskText)
+                                                }
+                                                ContextCompat.startForegroundService(context, runIntent)
+                                                showHistoryDialog = false
+                                            }
+                                        ) { Text(if (rec.succeeded) "Run again" else "Retry") }
+                                        if (!rec.succeeded) {
+                                            OutlinedButton(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    val fixIntent = Intent(context, BubbleService::class.java).apply {
+                                                        action = BubbleService.ACTION_RUN_TASK
+                                                        putExtra(BubbleService.EXTRA_TASK_TEXT, rec.taskText)
+                                                    }
+                                                    ContextCompat.startForegroundService(context, fixIntent)
+                                                    showHistoryDialog = false
+                                                }
+                                            ) { Text("Fix") }
+                                        }
+                                        rec.undoCommand?.let { undo ->
+                                            OutlinedButton(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    if (!ActivityTracker.executeUndo(context, undo)) {
+                                                        val undoIntent = Intent(context, BubbleService::class.java).apply {
+                                                            action = BubbleService.ACTION_RUN_TASK
+                                                            putExtra(BubbleService.EXTRA_TASK_TEXT, undo)
+                                                        }
+                                                        ContextCompat.startForegroundService(context, undoIntent)
+                                                    }
+                                                    showHistoryDialog = false
+                                                }
+                                            ) { Text("Undo") }
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = {
+                                            editingAutomation = AutomationEntity(
+                                                name = rec.taskText.take(28),
+                                                triggerType = TriggerType.BT_CONNECTED.name,
+                                                actionCommand = rec.taskText
+                                            )
+                                            showHistoryDialog = false
+                                            showAutomationBuilder = true
+                                        }
+                                    ) { Text("Make automation") }
+                                }
+                            }
+                        }
+                        if (activityRecords.isEmpty()) {
+                            historyItems.take(20).forEach { item ->
+                                SwipeableListItemCard(
+                                    icon = Icons.Default.List,
+                                    title = item.taskText,
+                                    subtitle = "${item.outcome} • ${item.timeTakenMs}ms",
+                                    reduceAnimations = reduceAnimations,
+                                    onClick = {
+                                        val runIntent = Intent(context, BubbleService::class.java).apply {
+                                            action = BubbleService.ACTION_RUN_TASK
+                                            putExtra(BubbleService.EXTRA_TASK_TEXT, item.taskText)
+                                        }
+                                        ContextCompat.startForegroundService(context, runIntent)
+                                        showHistoryDialog = false
+                                    },
+                                    onDelete = {}
+                                )
+                            }
                         }
                     }
                 }
@@ -1414,10 +1605,9 @@ fun KriyaSetupScreen(
             ) {
                 val navItems = listOf(
                     Triple(0, 0, strings.navHome),
-                    Triple(1, R.drawable.ic_playlist_play, strings.navRoutines),
-                    Triple(2, R.drawable.ic_bolt, strings.navSkills),
-                    Triple(3, R.drawable.ic_psychology, strings.navMemory),
-                    Triple(4, R.drawable.ic_tune, strings.navSettings)
+                    Triple(1, R.drawable.ic_bolt, strings.navAutomations),
+                    Triple(2, R.drawable.ic_psychology, strings.navMemory),
+                    Triple(3, R.drawable.ic_tune, strings.navSettings)
                 )
                 navItems.forEach { (idx, iconRes, label) ->
                     val selected = selectedTab == idx
@@ -1428,7 +1618,7 @@ fun KriyaSetupScreen(
                     NavigationBarItem(
                         selected = selected,
                         onClick = {
-                            if (idx in setOf(3, 4)) {
+                            if (idx in setOf(2, 3)) {
                                 requirePrivacyUnlock { selectedTab = idx }
                             } else {
                                 selectedTab = idx
@@ -1479,12 +1669,26 @@ fun KriyaSetupScreen(
                 val runHomeCommand: (String) -> Unit = { rawCmd ->
                     val cmd = rawCmd.trim()
                     if (cmd.isNotEmpty()) {
+                        val parsedForUndo = com.pavan.kriya.parser.CommandParser.parse(cmd)
+                        val undoCmd = ActivityTracker.computeUndoCommand(context, parsedForUndo)
+                        val t0 = System.currentTimeMillis()
                         when (val outcome = actionExecutor.handleCommand(cmd)) {
                             is ExecutionOutcome.Executed -> {
                                 when (val res = outcome.result) {
                                     is ActionResult.Success -> {
                                         commandFeedback = res.message
                                         commandInput = ""
+                                        ActivityTracker.record(
+                                            ActivityRecord(
+                                                taskText = cmd,
+                                                understood = cmd,
+                                                steps = listOf(ActivityStep(res.message, true)),
+                                                result = res.message,
+                                                succeeded = true,
+                                                timeTakenMs = System.currentTimeMillis() - t0,
+                                                undoCommand = undoCmd
+                                            )
+                                        )
                                         if (!UiPrefs.isFirstSuccessDone(context)) {
                                             UiPrefs.setFirstSuccessDone(context, true)
                                             showConfetti = true
@@ -1498,6 +1702,7 @@ fun KriyaSetupScreen(
                                         ContextCompat.startForegroundService(context, runIntent)
                                         commandFeedback = "Running \"$cmd\"..."
                                         commandInput = ""
+                                        StatsTracker.recordHomeTask(context, 1)
                                     }
                                 }
                             }
@@ -1507,8 +1712,13 @@ fun KriyaSetupScreen(
                             is ExecutionOutcome.AsyncTask -> {
                                 commandFeedback = outcome.initialMessage
                                 coroutineScope.launch {
-                                    commandFeedback = when (val res = outcome.run()) {
-                                        is ActionResult.Success -> res.message
+                                    val res = outcome.run()
+                                    commandFeedback = when (res) {
+                                        is ActionResult.Success -> {
+                                            StatsTracker.recordHomeTask(context, 1)
+                                            suggestionRepo.recordSuccess(cmd)
+                                            res.message
+                                        }
                                         is ActionResult.Failure -> res.reason
                                     }
                                 }
@@ -1570,7 +1780,65 @@ fun KriyaSetupScreen(
                     },
                     recentTasks = historyItems,
                     onRunRecent = { item -> runHomeCommand(item.taskText) },
+                    onOpenActivity = { showHistoryDialog = true },
                     feedbackText = commandFeedback,
+                    clarificationSummary = pendingChoice?.first ?: pendingSimChoice?.first,
+                    clarificationChips = when {
+                        pendingChoice != null -> pendingChoice!!.second.map { opt ->
+                            opt.label to {
+                                pendingChoice = null
+                                when (val next = opt.nextOutcome()) {
+                                    is ExecutionOutcome.Executed -> {
+                                        commandFeedback = when (val res = next.result) {
+                                            is ActionResult.Success -> res.message
+                                            is ActionResult.Failure -> res.reason
+                                        }
+                                    }
+                                    is ExecutionOutcome.NeedsConfirmation -> pendingConfirmation = next.pending
+                                    is ExecutionOutcome.NeedsSimChoice -> pendingSimChoice = next.summary to next.options
+                                    is ExecutionOutcome.NeedsChoice -> pendingChoice = next.summary to next.options
+                                    is ExecutionOutcome.AsyncTask -> {
+                                        commandFeedback = next.initialMessage
+                                        coroutineScope.launch {
+                                            commandFeedback = when (val res = next.run()) {
+                                                is ActionResult.Success -> res.message
+                                                is ActionResult.Failure -> res.reason
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pendingSimChoice != null -> pendingSimChoice!!.second.map { opt ->
+                            opt.label to {
+                                pendingSimChoice = null
+                                commandFeedback = when (val res = opt.execute()) {
+                                    is ActionResult.Success -> res.message
+                                    is ActionResult.Failure -> res.reason
+                                }
+                            }
+                        }
+                        else -> emptyList()
+                    },
+                    suggestionPrompt = pendingSuggestion?.suggestionPrompt(),
+                    onAcceptSuggestion = {
+                        val s = pendingSuggestion ?: return@HomeScreen
+                        pendingSuggestion = null
+                        coroutineScope.launch {
+                            suggestionRepo.acceptSuggestion(s)
+                            Toast.makeText(context, "Automation created!", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onDismissSuggestionNow = {
+                        val s = pendingSuggestion ?: return@HomeScreen
+                        pendingSuggestion = null
+                        coroutineScope.launch { suggestionRepo.dismissForNow(s.id) }
+                    },
+                    onDismissSuggestionForever = {
+                        val s = pendingSuggestion ?: return@HomeScreen
+                        pendingSuggestion = null
+                        coroutineScope.launch { suggestionRepo.dismissForever(s.id) }
+                    },
                     showConfetti = showConfetti,
                     onConfettiFinished = { showConfetti = false },
                     modifier = Modifier.padding(innerPadding)
@@ -1582,23 +1850,70 @@ fun KriyaSetupScreen(
                     .padding(innerPadding)
                     .padding(16.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "${strings.routinesTitle} (${routines.size})",
+                        text = "${strings.navAutomations} (${automations.size + routines.size + savedSkills.size})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
-                    TextButton(onClick = { requirePrivacyUnlock { showHistoryDialog = true } }) {
-                        Text(strings.historyTitle)
+                    Button(
+                        onClick = {
+                            editingAutomation = null
+                            showAutomationBuilder = true
+                        }
+                    ) { Text("+ New") }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Pause all automations", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = automationsGlobalPaused,
+                        onCheckedChange = {
+                            automationsGlobalPaused = it
+                            SettingsStore.setAutomationsGlobalPaused(context, it)
+                        }
+                    )
+                }
+                if (automations.isNotEmpty()) {
+                    Text("Automations (${automations.size})", style = MaterialTheme.typography.titleSmall)
+                    automations.forEach { auto ->
+                        SwipeableListItemCard(
+                            icon = Icons.Default.PlayArrow,
+                            title = "${auto.name}${if (auto.enabled) "" else " (Off)"}",
+                            subtitle = "${auto.summaryLine()} • Runs: ${auto.runCount}",
+                            reduceAnimations = reduceAnimations,
+                            onClick = {
+                                editingAutomation = auto
+                                showAutomationBuilder = true
+                            },
+                            onLongPress = {
+                                coroutineScope.launch {
+                                    automationRepo.duplicate(auto)
+                                    Toast.makeText(context, "Duplicated ${auto.name}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDelete = {
+                                coroutineScope.launch {
+                                    automationRepo.delete(auto.id)
+                                    val res = snackbarHostState.showSnackbar("Deleted ${auto.name}", actionLabel = "Undo")
+                                    if (res == SnackbarResult.ActionPerformed) {
+                                        automationRepo.save(auto.copy(id = 0L))
+                                    }
+                                }
+                            }
+                        )
                     }
                 }
-                if (routines.isEmpty()) {
+                if (automations.isEmpty() && routines.isEmpty() && savedSkills.isEmpty()) {
                     FriendlyEmptyState(
                         message = strings.emptyRoutines,
                         ctaLabel = "Go Home",
@@ -1606,86 +1921,70 @@ fun KriyaSetupScreen(
                         onCtaClick = { selectedTab = 0 }
                     )
                 } else {
-                    routines.forEach { routine ->
-                        val stepsList = routine.stepList()
-                        val schedStr = if (routine.scheduleHour != null && routine.scheduleMinute != null) {
-                            String.format(" â€¢ %02d:%02d", routine.scheduleHour, routine.scheduleMinute)
-                        } else ""
-                        SwipeableListItemCard(
-                            icon = Icons.Default.PlayArrow,
-                            title = "${routine.name}$schedStr",
-                            subtitle = "${stepsList.size} steps: ${stepsList.joinToString(" â†’ ")}",
-                            reduceAnimations = reduceAnimations,
-                            onClick = {
-                                val runIntent = Intent(context, BubbleService::class.java).apply {
-                                    action = BubbleService.ACTION_RUN_ROUTINE
-                                    putExtra(BubbleService.EXTRA_ROUTINE_NAME, routine.name)
-                                }
-                                ContextCompat.startForegroundService(context, runIntent)
-                                Toast.makeText(context, "Running \"${routine.name}\"", Toast.LENGTH_SHORT).show()
-                            },
-                            onLongPress = { editingRoutine = routine },
-                            onDelete = {
-                                coroutineScope.launch {
-                                    routineRepo.deleteRoutine(routine.id)
-                                    RoutineScheduler.cancel(context, routine.id, routine.name)
-                                    val res = snackbarHostState.showSnackbar("Deleted ${routine.name}", actionLabel = "Undo")
-                                    if (res == SnackbarResult.ActionPerformed) {
-                                        routineRepo.createOrUpdateRoutine(routine.name, stepsList)
+                    if (routines.isNotEmpty()) {
+                        Text("${strings.routinesTitle} (${routines.size})", style = MaterialTheme.typography.titleSmall)
+                        routines.forEach { routine ->
+                            val stepsList = routine.stepList()
+                            val schedStr = if (routine.scheduleHour != null && routine.scheduleMinute != null) {
+                                String.format(" • %02d:%02d", routine.scheduleHour, routine.scheduleMinute)
+                            } else ""
+                            SwipeableListItemCard(
+                                icon = Icons.Default.PlayArrow,
+                                title = "${routine.name}$schedStr",
+                                subtitle = "${stepsList.size} steps: ${stepsList.joinToString(" → ")}",
+                                reduceAnimations = reduceAnimations,
+                                onClick = {
+                                    lastUsedRoutine = routine.name
+                                    UiPrefs.setLastUsedRoutine(context, routine.name)
+                                    val runIntent = Intent(context, BubbleService::class.java).apply {
+                                        action = BubbleService.ACTION_RUN_ROUTINE
+                                        putExtra(BubbleService.EXTRA_ROUTINE_NAME, routine.name)
+                                    }
+                                    ContextCompat.startForegroundService(context, runIntent)
+                                    Toast.makeText(context, "Running \"${routine.name}\"", Toast.LENGTH_SHORT).show()
+                                },
+                                onLongPress = { editingRoutine = routine },
+                                onDelete = {
+                                    coroutineScope.launch {
+                                        routineRepo.deleteRoutine(routine.id)
+                                        RoutineScheduler.cancel(context, routine.id, routine.name)
+                                        val res = snackbarHostState.showSnackbar("Deleted ${routine.name}", actionLabel = "Undo")
+                                        if (res == SnackbarResult.ActionPerformed) {
+                                            routineRepo.createOrUpdateRoutine(routine.name, stepsList)
+                                        }
                                     }
                                 }
-                            }
-                        )
+                            )
+                        }
+                    }
+                    if (savedSkills.isNotEmpty()) {
+                        Text("${strings.skillsTitle} (${savedSkills.size})", style = MaterialTheme.typography.titleSmall)
+                        savedSkills.forEach { skill ->
+                            SwipeableListItemCard(
+                                icon = Icons.Default.Build,
+                                title = skill.pattern,
+                                subtitle = "${skill.appLabel}: ${skill.stepsScript}",
+                                reduceAnimations = reduceAnimations,
+                                onClick = {
+                                    val runIntent = Intent(context, BubbleService::class.java).apply {
+                                        action = BubbleService.ACTION_RUN_TASK
+                                        putExtra(BubbleService.EXTRA_TASK_TEXT, skill.pattern)
+                                    }
+                                    ContextCompat.startForegroundService(context, runIntent)
+                                },
+                                onDelete = {
+                                    coroutineScope.launch {
+                                        skillRepo.deleteSkill(skill.id)
+                                        snackbarHostState.showSnackbar("Deleted skill ${skill.pattern}")
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
 
-            2 -> Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(16.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "${strings.skillsTitle} (${savedSkills.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (savedSkills.isEmpty()) {
-                    FriendlyEmptyState(
-                        message = strings.emptySkills,
-                        ctaLabel = "Run a Task",
-                        reduceAnimations = reduceAnimations,
-                        onCtaClick = { selectedTab = 0 }
-                    )
-                } else {
-                    savedSkills.forEach { skill ->
-                        SwipeableListItemCard(
-                            icon = Icons.Default.Build,
-                            title = skill.pattern,
-                            subtitle = "${skill.appLabel}: ${skill.stepsScript}",
-                            reduceAnimations = reduceAnimations,
-                            onClick = {
-                                val runIntent = Intent(context, BubbleService::class.java).apply {
-                                    action = BubbleService.ACTION_RUN_TASK
-                                    putExtra(BubbleService.EXTRA_TASK_TEXT, skill.pattern)
-                                }
-                                ContextCompat.startForegroundService(context, runIntent)
-                            },
-                            onDelete = {
-                                coroutineScope.launch {
-                                    skillRepo.deleteSkill(skill.id)
-                                    snackbarHostState.showSnackbar("Deleted skill ${skill.pattern}")
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-
-            3 -> {
+            2 -> {
                 var newKey by remember { mutableStateOf("") }
                 var newValue by remember { mutableStateOf("") }
                 var newFact by remember { mutableStateOf("") }
@@ -1924,9 +2223,23 @@ fun KriyaSetupScreen(
                         }
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
-                            onClick = { onboardingDone = false }
-                        ) { Text("Replay Onboarding Wizard") }
+                            onClick = { showAdvancedDialog = true }
+                        ) { Text("Advanced & Diagnostics") }
 
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Automation suggestions", style = MaterialTheme.typography.bodyMedium)
+                            Switch(
+                                checked = suggestionsEnabled,
+                                onCheckedChange = {
+                                    suggestionsEnabled = it
+                                    SettingsStore.setSuggestionsEnabled(context, it)
+                                }
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,

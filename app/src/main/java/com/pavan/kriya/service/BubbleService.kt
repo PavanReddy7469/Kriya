@@ -51,6 +51,9 @@ import com.pavan.kriya.agent.LlmManager
 import com.pavan.kriya.agent.ScreenReader
 import com.pavan.kriya.agent.ScriptedBrain
 import com.pavan.kriya.agent.TaskPlanner
+import com.pavan.kriya.data.ActivityRecord
+import com.pavan.kriya.data.ActivityStep
+import com.pavan.kriya.data.ActivityTracker
 import com.pavan.kriya.data.AppResolver
 import com.pavan.kriya.data.CrashLogger
 import com.pavan.kriya.data.MemoryRepository
@@ -62,6 +65,7 @@ import com.pavan.kriya.data.SettingsStore
 import com.pavan.kriya.data.SkillRepository
 import com.pavan.kriya.data.TaskHistoryRepository
 import com.pavan.kriya.parser.CommandParser
+import com.pavan.kriya.parser.ConversationContext
 import com.pavan.kriya.parser.ParsedCommand
 import com.pavan.kriya.parser.TeluguNormalizer
 import com.pavan.kriya.safety.KriyaPauseManager
@@ -124,6 +128,8 @@ class BubbleService : Service() {
     private var pendingConfirmation: PendingConfirmation? = null
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var automationReceiver: android.content.BroadcastReceiver? = null
+    private var lastAudioSourceKind: String = ""
     private var agentOverlayView: View? = null
     private var activeAgentLoop: AgentLoop? = null
     private var activePlanner: TaskPlanner? = null
@@ -145,7 +151,36 @@ class BubbleService : Service() {
         voiceFeedback = VoiceFeedback(applicationContext)
         headsetCallback = HeadsetAudioHelper.registerHeadsetCallback(applicationContext) { source ->
             onHeadsetChangedUi?.invoke(source)
+            val newKind = when (source) {
+                is com.pavan.kriya.voice.HeadsetSource.Wired -> "WIRED"
+                is com.pavan.kriya.voice.HeadsetSource.Bluetooth -> "BT:${source.name}"
+                is com.pavan.kriya.voice.HeadsetSource.None -> "NONE"
+            }
+            if (lastAudioSourceKind.isNotEmpty() && newKind != lastAudioSourceKind) {
+                when {
+                    newKind == "WIRED" -> com.pavan.kriya.data.AutomationRunner.onTrigger(
+                        applicationContext,
+                        com.pavan.kriya.data.TriggerType.HEADSET_PLUGGED
+                    )
+                    lastAudioSourceKind == "WIRED" && newKind == "NONE" -> com.pavan.kriya.data.AutomationRunner.onTrigger(
+                        applicationContext,
+                        com.pavan.kriya.data.TriggerType.HEADSET_UNPLUGGED
+                    )
+                    newKind.startsWith("BT:") -> com.pavan.kriya.data.AutomationRunner.onTrigger(
+                        applicationContext,
+                        com.pavan.kriya.data.TriggerType.BT_CONNECTED,
+                        newKind.removePrefix("BT:")
+                    )
+                    lastAudioSourceKind.startsWith("BT:") && newKind == "NONE" -> com.pavan.kriya.data.AutomationRunner.onTrigger(
+                        applicationContext,
+                        com.pavan.kriya.data.TriggerType.BT_DISCONNECTED,
+                        lastAudioSourceKind.removePrefix("BT:")
+                    )
+                }
+            }
+            lastAudioSourceKind = newKind
         }
+        registerAutomationReceiver()
         setupMediaSession()
         KriyaAccessibilityService.instance?.onVolumeKillSwitch = {
             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -254,11 +289,14 @@ class BubbleService : Service() {
         return START_STICKY
     }
 
-    private fun handleExternalCommand(cmdText: String) {
+    private fun handleExternalCommand(rawCmdText: String) {
         try {
+            val cmdText = ConversationContext.resolveFollowUp(rawCmdText)
             val phase1 = CommandParser.parse(cmdText) { appName ->
                 appResolver.resolve(appName) != null
             }
+            ConversationContext.update(cmdText, phase1)
+            val undoCmd = ActivityTracker.computeUndoCommand(this, phase1)
             if (phase1 is ParsedCommand.DarkMode) {
                 serviceScope.launch {
                     val existingSkill = skillRepository.findMatchingSkill(cmdText)
@@ -313,7 +351,20 @@ class BubbleService : Service() {
                                 }
                                 serviceScope.launch {
                                     historyRepository.record(cmdText, "Phase 1", res.message, 0L)
+                                    com.pavan.kriya.data.StatsTracker.recordBackgroundTask(applicationContext)
+                                    com.pavan.kriya.data.SuggestionRepository(applicationContext).recordSuccess(cmdText)
                                 }
+                                val actRec = ActivityRecord(
+                                    taskText = cmdText,
+                                    understood = cmdText,
+                                    steps = listOf(ActivityStep(res.message, true)),
+                                    result = res.message,
+                                    succeeded = true,
+                                    timeTakenMs = 0L,
+                                    undoCommand = undoCmd
+                                )
+                                ActivityTracker.record(actRec)
+                                showActivityNotification(actRec)
                                 return
                             }
                             is ActionResult.Failure -> {
@@ -418,6 +469,8 @@ class BubbleService : Service() {
             am?.unregisterAudioDeviceCallback(cb)
         }
         headsetCallback = null
+        automationReceiver?.let { runCatching { unregisterReceiver(it) } }
+        automationReceiver = null
         mediaKeyDownJob?.cancel()
         runCatching {
             mediaSession?.isActive = false
@@ -734,6 +787,11 @@ class BubbleService : Service() {
 
         addAction("Mic", "#4F46E5") { triggerVoiceFromMediaButton() }
         addAction("Type", "#8B5CF6") { showCommandPanel() }
+        addAction("Teach", "#7C3AED") {
+            val acc = KriyaAccessibilityService.instance
+            if (acc != null) startTeachModeOverlay(acc)
+            else Toast.makeText(applicationContext, "Enable Accessibility Service first", Toast.LENGTH_SHORT).show()
+        }
         val isPaused = SettingsStore.isKriyaPaused(this)
         addAction(if (isPaused) "Resume" else "Pause", "#0891B2") {
             if (isPaused) KriyaPauseManager.resume(this) else KriyaPauseManager.pause(this)
@@ -965,12 +1023,6 @@ class BubbleService : Service() {
             setPadding(0, dp(8), 0, 0)
         }
 
-        val runBtn = Button(this).apply {
-            text = "Run Command"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#4F46E5"))
-        }
-
         fun launchAgentOrWarn(taskText: String) {
             if (activeAgentJob?.isActive == true) {
                 statusText.text = "Kriya is busy"
@@ -1141,8 +1193,9 @@ class BubbleService : Service() {
 
         fun submitCommand(fromVoice: Boolean = false) {
             lastCommandWasVoice = fromVoice
-            val cmdText = inputBox.text?.toString().orEmpty().trim()
-            if (cmdText.isEmpty()) return
+            val rawText = inputBox.text?.toString().orEmpty().trim()
+            if (rawText.isEmpty()) return
+            val cmdText = ConversationContext.resolveFollowUp(rawText)
 
             // A. If waiting for a missing memory value (e.g. "What is your playlist?")
             missingMemoryKeyToSave?.let { key ->
@@ -1395,80 +1448,67 @@ class BubbleService : Service() {
             }
         }
 
-        val chipsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
+        panel.addView(confirmRow)
+        panel.addView(simRow)
 
-        fun makeIconChip(label: String, onClick: () -> Unit): Button {
-            return Button(this).apply {
-                text = label
-                setTextColor(Color.parseColor("#F5F6FF"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+        ActivityTracker.latest.value?.let { latest ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(16).toFloat()
                     setColor(Color.parseColor("#161A33"))
                     setStroke(dp(1), Color.parseColor("#1AFFFFFF"))
                 }
-                setOnClickListener { onClick() }
             }
-        }
-
-        val teachChip = makeIconChip("Teach") {
-            val acc = KriyaAccessibilityService.instance
-            if (acc == null) {
-                statusText.visibility = View.VISIBLE
-                statusText.text = "Enable Accessibility Service first"
-            } else {
-                removePanel()
-                startTeachModeOverlay(acc)
+            val titleTv = TextView(this).apply {
+                text = "${if (latest.succeeded) "✓" else "✕"} ${latest.understood} (${latest.timeTakenMs}ms)"
+                setTextColor(Color.parseColor(if (latest.succeeded) "#22C55E" else "#F59E0B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             }
-        }
-        val routinesChip = makeIconChip("Routines") {
-            removePanel()
-            val i = Intent(this@BubbleService, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val resTv = TextView(this).apply {
+                text = latest.failedStepPlain?.let { "Failed: $it" } ?: latest.result
+                setTextColor(Color.parseColor("#B4B8D6"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             }
-            startActivity(i)
-        }
-        val pauseChip = makeIconChip(if (isPausedNow) "Resume" else "Pause") {
-            if (SettingsStore.isKriyaPaused(this)) {
-                KriyaPauseManager.resume(this)
-            } else {
-                KriyaPauseManager.pause(this)
+            card.addView(titleTv)
+            card.addView(resTv)
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6), 0, 0)
             }
-            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
-            removePanel()
-        }
-
-        chipsRow.addView(teachChip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        chipsRow.addView(routinesChip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-        chipsRow.addView(pauseChip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        panel.addView(chipsRow)
-
-        if (com.pavan.kriya.ui.UiPrefs.isDeveloperMode(this)) {
-            val dumpChip = makeIconChip("Dump Screen") {
-                removePanel()
-                serviceScope.launch {
-                    delay(600L)
-                    val snapshot = ScreenReader.dumpToLogcat(KriyaAccessibilityService.instance)
-                    val pkg = snapshot.packageName.ifEmpty { "none" }
-                    showCommandPanel()
-                    Toast.makeText(applicationContext, "Dumped $pkg (${snapshot.nodes.size} nodes)", Toast.LENGTH_SHORT).show()
+            val runAgainBtn = Button(this).apply {
+                text = if (latest.succeeded) "Run again" else "Retry"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setBackgroundColor(Color.parseColor("#6366F1"))
+                setOnClickListener {
+                    inputBox.setText(latest.taskText)
+                    submitCommand()
                 }
             }
-            panel.addView(
-                dumpChip,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(6)
+            btnRow.addView(runAgainBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            latest.undoCommand?.let { undo ->
+                val undoBtn = Button(this).apply {
+                    text = "Undo"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setBackgroundColor(Color.parseColor("#475569"))
+                    setOnClickListener {
+                        if (!ActivityTracker.executeUndo(this@BubbleService, undo)) {
+                            inputBox.setText(undo)
+                            submitCommand()
+                        }
+                    }
                 }
-            )
+                btnRow.addView(undoBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+            }
+            card.addView(btnRow)
+            panel.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            })
         }
-
-        panel.addView(confirmRow)
-        panel.addView(simRow)
 
         val panelWidthPx = minOf(
             (resources.displayMetrics.widthPixels * 0.92f).toInt(),
@@ -1853,6 +1893,28 @@ class BubbleService : Service() {
                     outcome = finalMsg,
                     timeTakenMs = elapsedMs
                 )
+                val stepLabels = scriptToRun.split(";").map { it.trim() }.filter { it.isNotEmpty() && !it.equals("done", true) }
+                val stepResults = stepLabels.mapIndexed { idx, lbl ->
+                    ActivityStep(lbl, result is AgentLoopResult.Completed || idx < stepsCount - 1)
+                }
+                val actRec = ActivityRecord(
+                    taskText = task,
+                    understood = SafetyGuardrails.describePlanInPlainWords(scriptToRun).ifBlank { task },
+                    steps = stepResults,
+                    result = finalMsg,
+                    succeeded = result is AgentLoopResult.Completed,
+                    failedStepPlain = (result as? AgentLoopResult.Failed)?.reason,
+                    timeTakenMs = elapsedMs,
+                    undoCommand = null
+                )
+                ActivityTracker.record(actRec)
+                showActivityNotification(actRec)
+                com.pavan.kriya.data.StatsTracker.recordBackgroundTask(applicationContext)
+                if (result is AgentLoopResult.Completed) {
+                    serviceScope.launch {
+                        com.pavan.kriya.data.SuggestionRepository(applicationContext).recordSuccess(task)
+                    }
+                }
                 safetyLogRepository.record(
                     taskText = task,
                     appName = preferredPkg ?: "-",
@@ -2370,6 +2432,38 @@ class BubbleService : Service() {
             .build()
     }
 
+    private fun showActivityNotification(record: ActivityRecord) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val runAgainIntent = PendingIntent.getService(
+            this,
+            61,
+            Intent(this, BubbleService::class.java).apply {
+                action = ACTION_RUN_TASK
+                putExtra(EXTRA_TASK_TEXT, record.taskText)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_kriya_bubble)
+            .setContentTitle(if (record.succeeded) "Done: ${record.understood}" else "Failed: ${record.understood}")
+            .setContentText("${record.result} (${record.timeTakenMs}ms)")
+            .addAction(0, "Run again", runAgainIntent)
+            .setAutoCancel(true)
+        record.undoCommand?.let { undo ->
+            val undoIntent = PendingIntent.getService(
+                this,
+                62,
+                Intent(this, BubbleService::class.java).apply {
+                    action = ACTION_RUN_TASK
+                    putExtra(EXTRA_TASK_TEXT, undo)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Undo", undoIntent)
+        }
+        nm.notify(3003, builder.build())
+    }
+
     private fun showResumeReminderNotification(appLabel: String) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         val resumeIntent = PendingIntent.getService(
@@ -2386,6 +2480,55 @@ class BubbleService : Service() {
             .setAutoCancel(true)
             .build()
         nm.notify(3002, notif)
+    }
+
+    private fun registerAutomationReceiver() {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_POWER_CONNECTED ->
+                        com.pavan.kriya.data.AutomationRunner.onTrigger(
+                            applicationContext,
+                            com.pavan.kriya.data.TriggerType.CHARGER_CONNECTED
+                        )
+                    Intent.ACTION_POWER_DISCONNECTED ->
+                        com.pavan.kriya.data.AutomationRunner.onTrigger(
+                            applicationContext,
+                            com.pavan.kriya.data.TriggerType.CHARGER_DISCONNECTED
+                        )
+                    Intent.ACTION_SCREEN_ON ->
+                        com.pavan.kriya.data.AutomationRunner.onTrigger(
+                            applicationContext,
+                            com.pavan.kriya.data.TriggerType.SCREEN_ON
+                        )
+                    android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED ->
+                        com.pavan.kriya.data.AutomationRunner.onTrigger(
+                            applicationContext,
+                            com.pavan.kriya.data.TriggerType.BT_CONNECTED
+                        )
+                    android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED ->
+                        com.pavan.kriya.data.AutomationRunner.onTrigger(
+                            applicationContext,
+                            com.pavan.kriya.data.TriggerType.BT_DISCONNECTED
+                        )
+                }
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            automationReceiver = receiver
+        }
     }
 
     private fun dp(value: Int): Int {

@@ -107,6 +107,10 @@ class KriyaAccessibilityService : AccessibilityService() {
         try {
             val pkg = event.packageName?.toString() ?: return
 
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                com.pavan.kriya.data.AutomationRunner.onWindowPackageChanged(this, pkg)
+            }
+
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 SettingsStore.isAutoPauseOnBlockedApp(this) &&
                 pkg != "com.pavan.kriya" &&

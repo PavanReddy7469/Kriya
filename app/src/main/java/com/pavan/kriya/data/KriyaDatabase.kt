@@ -13,9 +13,11 @@ import androidx.room.RoomDatabase
         FavoriteEntity::class,
         FactEntity::class,
         RoutineEntity::class,
-        SafetyLogEntity::class
+        SafetyLogEntity::class,
+        AutomationEntity::class,
+        TaskPatternEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class KriyaDatabase : RoomDatabase() {
@@ -26,6 +28,8 @@ abstract class KriyaDatabase : RoomDatabase() {
     abstract fun memoryDao(): MemoryDao
     abstract fun routineDao(): RoutineDao
     abstract fun safetyLogDao(): SafetyLogDao
+    abstract fun automationDao(): AutomationDao
+    abstract fun taskPatternDao(): TaskPatternDao
 
     companion object {
         @Volatile

@@ -19,6 +19,7 @@ import com.pavan.kriya.safety.SafetyGuardrails
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.parser.CallControlAction
 import com.pavan.kriya.parser.CommandParser
+import com.pavan.kriya.parser.ConversationContext
 import com.pavan.kriya.parser.ParsedCommand
 import com.pavan.kriya.parser.VolumeAction
 
@@ -66,9 +67,11 @@ class ActionExecutor(private val context: Context) {
     private val appResolver = AppResolver(context)
 
     fun handleCommand(rawInput: String): ExecutionOutcome {
-        val cmd = CommandParser.parse(rawInput) { appQuery ->
+        val resolvedInput = ConversationContext.resolveFollowUp(rawInput)
+        val cmd = CommandParser.parse(resolvedInput) { appQuery ->
             appResolver.resolve(appQuery) != null
         }
+        ConversationContext.update(resolvedInput, cmd)
         return when (cmd) {
             is ParsedCommand.SetAlarm -> {
                 ExecutionOutcome.Executed(

@@ -82,6 +82,7 @@ class KriyaNotificationListener : NotificationListenerService() {
                 markAsReadIntent = markReadIntent
             )
         )
+        com.pavan.kriya.data.AutomationRunner.onNotificationReceived(this, appLabel, sender, shortText)
     }
 
     companion object {
