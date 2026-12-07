@@ -1,5 +1,6 @@
 package com.pavan.kriya.ui.components
 
+import android.util.Log
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -16,7 +17,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,38 +28,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.pavan.kriya.ui.theme.KriyaColors
+import com.pavan.kriya.ui.theme.KriyaDimens
 import kotlinx.coroutines.delay
 
 /**
- * Reusable semi-transparent GlassCard with a thin gradient border (no expensive blur).
+ * Reusable surface card with 1dp outline (no bare border on pure black).
  */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 24.dp,
+    cornerRadius: Dp = KriyaDimens.CardRadius,
+    padding: Dp = KriyaDimens.CardPadding,
+    surfaceColor: Color = MaterialTheme.colorScheme.surface,
     reduceAnimations: Boolean = false,
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val fillColor = if (isDark) {
-        Color.White.copy(alpha = 0.06f)
-    } else {
-        Color.White.copy(alpha = 0.88f)
-    }
-    val borderBrush = Brush.linearGradient(
-        colors = listOf(
-            KriyaColors.Indigo.copy(alpha = if (isDark) 0.55f else 0.35f),
-            KriyaColors.Violet.copy(alpha = if (isDark) 0.45f else 0.25f),
-            KriyaColors.Cyan.copy(alpha = if (isDark) 0.40f else 0.25f)
-        )
-    )
     val shape = RoundedCornerShape(cornerRadius)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -69,8 +62,8 @@ fun GlassCard(
     val baseModifier = modifier
         .scale(scale)
         .clip(shape)
-        .background(fillColor, shape)
-        .border(BorderStroke(1.dp, borderBrush), shape)
+        .background(surfaceColor, shape)
+        .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline), shape)
         .let { m ->
             if (onClick != null) {
                 m.clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
@@ -80,8 +73,35 @@ fun GlassCard(
         }
 
     Box(
-        modifier = baseModifier.padding(16.dp),
+        modifier = baseModifier.padding(padding),
         content = content
+    )
+}
+
+/**
+ * Single-line label for buttons and chips that never wraps across lines
+ * and logs overflow in debug builds.
+ */
+@Composable
+fun SingleLineLabel(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    style: TextStyle = LocalTextStyle.current
+) {
+    Text(
+        text = text,
+        modifier = modifier,
+        color = color,
+        style = style,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        onTextLayout = { result ->
+            if (result.hasVisualOverflow || result.lineCount > 1) {
+                Log.w("KriyaUI", "SingleLineLabel overflow/wrap: \"$text\" (lines=${result.lineCount})")
+            }
+        }
     )
 }
 

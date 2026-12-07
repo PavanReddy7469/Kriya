@@ -36,11 +36,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
@@ -56,6 +58,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -85,8 +88,11 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -132,8 +138,9 @@ import com.pavan.kriya.ui.screens.HomeScreen
 import com.pavan.kriya.ui.screens.OnboardingScreen
 import com.pavan.kriya.ui.screens.OnboardingStep
 import com.pavan.kriya.ui.screens.SetupCheckItem
-import com.pavan.kriya.ui.screens.SetupStatusContent
+import com.pavan.kriya.ui.screens.SetupStatusScreen
 import com.pavan.kriya.ui.screens.SwipeableListItemCard
+import com.pavan.kriya.ui.theme.KriyaColors
 import com.pavan.kriya.ui.theme.KriyaTheme
 import com.pavan.kriya.voice.HeadsetAudioHelper
 import com.pavan.kriya.voice.HeadsetSource
@@ -175,6 +182,8 @@ fun KriyaSetupScreen(
     var reduceAnimations by remember { mutableStateOf(UiPrefs.isReduceAnimations(context)) }
     var uiLanguage by remember { mutableStateOf(UiPrefs.getUiLanguage(context)) }
     var onboardingDone by remember { mutableStateOf(UiPrefs.isOnboardingDone(context)) }
+    var developerMode by remember { mutableStateOf(UiPrefs.isDeveloperMode(context)) }
+    var lastUsedRoutine by remember { mutableStateOf(UiPrefs.getLastUsedRoutine(context)) }
     var showConfetti by remember { mutableStateOf(false) }
     var isAppForeground by remember { mutableStateOf(true) }
     var isScreenOn by remember { mutableStateOf(true) }
@@ -673,7 +682,7 @@ fun KriyaSetupScreen(
         )
         AlertDialog(
             onDismissRequest = { showPhoneControlsDialog = false },
-            title = { Text("Phone Controls (Phase 5.1)") },
+            title = { Text("Phone Controls") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1250,105 +1259,112 @@ fun KriyaSetupScreen(
             SetupCheckItem("Accessibility Service", "Screen agent & WhatsApp Send", status.accessibilityGranted) {
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             },
-            SetupCheckItem("Notification Access", "Phase 5.3 messages by voice", status.notificationAccessGranted) {
+            SetupCheckItem("Notification Access", "Messages by voice", status.notificationAccessGranted) {
                 context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             },
             SetupCheckItem("Battery Unrestricted", "Prevents background kill", status.batteryUnrestricted, "Settings") {
                 context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         )
-        AlertDialog(
-            onDismissRequest = { showSetupStatusDialog = false },
-            title = { Text(strings.setupAndStatus) },
-            text = {
-                SetupStatusContent(
-                    checks = setupChecks,
-                    modelStatus = modelStatus,
-                    savedModelPath = savedModelPath,
-                    hasInternetPermission = hasInternetPermission,
-                    kriyaPauseState = kriyaPauseState,
-                    hasWriteSecure = hasWriteSecure,
-                    activeAudioSourceLabel = activeAudioSourceLabel,
-                    bubbleRunning = bubbleRunning,
-                    wakeWordRunning = wakeWordRunning,
-                    reduceAnimations = reduceAnimations,
-                    onLoadModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
-                    onReleaseModel = { coroutineScope.launch { LlmManager.release() } },
-                    onTogglePauseKriya = {
-                        val res = if (kriyaPauseState == KriyaAccessibilityState.ACTIVE) {
-                            KriyaPauseManager.pause(context)
-                        } else {
-                            KriyaPauseManager.resume(context)
-                        }
-                        val msg = when (res) {
-                            is PauseResumeOutcome.Success -> res.message
-                            is PauseResumeOutcome.NeedsPermission -> res.message
-                        }
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                        kriyaPauseState = KriyaPauseManager.getState(context)
-                        status = PermissionHelper.getStatus(context)
-                    },
-                    onCopyAdb = {
-                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("ADB Command", KriyaPauseManager.ADB_GRANT_CMD))
-                        Toast.makeText(context, "Copied ADB command", Toast.LENGTH_SHORT).show()
-                    },
-                    onToggleBubble = {
-                        val intent = Intent(context, BubbleService::class.java).apply {
-                            if (bubbleRunning) action = BubbleService.ACTION_STOP
-                        }
-                        if (bubbleRunning) {
-                            context.stopService(intent)
-                            bubbleRunning = false
-                        } else if (Settings.canDrawOverlays(context)) {
-                            ContextCompat.startForegroundService(context, intent)
-                            bubbleRunning = true
-                        } else {
-                            Toast.makeText(context, "Grant Display Over Other Apps first", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    onToggleWakeWord = {
-                        if (!status.recordAudioGranted) {
-                            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                        } else {
-                            val intent = Intent(context, WakeWordService::class.java).apply {
-                                action = if (wakeWordRunning) WakeWordService.ACTION_STOP else WakeWordService.ACTION_START
-                            }
-                            if (!wakeWordRunning && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                context.startForegroundService(intent)
-                            } else {
-                                context.startService(intent)
-                            }
-                            wakeWordRunning = !wakeWordRunning
-                        }
-                    },
-                    onOpenWizard = { showSetupStatusDialog = false; showWizardDialog = true },
-                    onOpenSelfTest = {
-                        showSetupStatusDialog = false
-                        showSelfTestDialog = true
-                        if (selfTestChecks.isEmpty() && !isRunningSelfTest) {
-                            isRunningSelfTest = true
-                            coroutineScope.launch {
-                                selfTestChecks = SelfTestRunner.runAllChecks(context)
-                                isRunningSelfTest = false
-                            }
-                        }
-                    },
-                    onOpenDryRun = {
-                        showSetupStatusDialog = false
-                        dryRunResults = SelfTestRunner.runDryRunParserSuite()
-                        showDryRunDialog = true
-                    },
-                    onOpenAudit = { showSetupStatusDialog = false; showPermissionsAuditDialog = true },
-                    onOpenSafetyLog = { showSetupStatusDialog = false; requirePrivacyUnlock { showSafetyLogDialog = true } },
-                    onOpenCrashLogs = { showSetupStatusDialog = false; showCrashLogsDialog = true },
-                    onOpenPhoneControls = { showSetupStatusDialog = false; showPhoneControlsDialog = true }
-                )
+        SetupStatusScreen(
+            checks = setupChecks,
+            modelStatus = modelStatus,
+            savedModelPath = savedModelPath,
+            modelTestResult = modelTestResult,
+            isTestingModel = isTestingModel,
+            hasInternetPermission = hasInternetPermission,
+            kriyaPauseState = kriyaPauseState,
+            hasWriteSecure = hasWriteSecure,
+            activeAudioSourceLabel = activeAudioSourceLabel,
+            bubbleRunning = bubbleRunning,
+            wakeWordEnabled = wakeWordEnabled,
+            wakeWordOverBt = wakeWordOverBt,
+            developerMode = developerMode,
+            reduceAnimations = reduceAnimations,
+            onBack = { showSetupStatusDialog = false },
+            onToggleBubble = { enabled ->
+                val intent = Intent(context, BubbleService::class.java).apply {
+                    if (!enabled) action = BubbleService.ACTION_STOP
+                }
+                if (!enabled) {
+                    context.stopService(intent)
+                    bubbleRunning = false
+                } else if (Settings.canDrawOverlays(context)) {
+                    ContextCompat.startForegroundService(context, intent)
+                    bubbleRunning = true
+                } else {
+                    Toast.makeText(context, "Grant Display Over Other Apps first", Toast.LENGTH_SHORT).show()
+                }
             },
-            confirmButton = {
-                TextButton(onClick = { showSetupStatusDialog = false }) { Text("Close") }
-            }
+            onToggleWakeWord = { enabled ->
+                wakeWordEnabled = enabled
+                SettingsStore.setWakeWordEnabled(context, enabled)
+                if (enabled && !status.recordAudioGranted) {
+                    runtimePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                } else {
+                    val intent = Intent(context, WakeWordService::class.java).apply {
+                        action = if (enabled) WakeWordService.ACTION_START else WakeWordService.ACTION_STOP
+                    }
+                    if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    } else {
+                        context.startService(intent)
+                    }
+                    wakeWordRunning = enabled
+                }
+            },
+            onToggleWakeWordBt = { enabled ->
+                wakeWordOverBt = enabled
+                SettingsStore.setWakeWordOverBluetooth(context, enabled)
+            },
+            onTogglePauseKriya = { pause ->
+                val res = if (pause) KriyaPauseManager.pause(context) else KriyaPauseManager.resume(context)
+                val msg = when (res) {
+                    is PauseResumeOutcome.Success -> res.message
+                    is PauseResumeOutcome.NeedsPermission -> res.message
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                kriyaPauseState = KriyaPauseManager.getState(context)
+                status = PermissionHelper.getStatus(context)
+            },
+            onCopyAdb = {
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("ADB Command", KriyaPauseManager.ADB_GRANT_CMD))
+                Toast.makeText(context, "Copied ADB command", Toast.LENGTH_SHORT).show()
+            },
+            onLoadModel = { modelPickerLauncher.launch(arrayOf("*/*")) },
+            onUnloadModel = { coroutineScope.launch { LlmManager.release() } },
+            onTestModel = {
+                isTestingModel = true
+                coroutineScope.launch {
+                    val res = LlmManager.testModel(context)
+                    modelTestResult = res.getOrElse { it.localizedMessage ?: "Test failed" }
+                    isTestingModel = false
+                }
+            },
+            onOpenWizard = { showSetupStatusDialog = false; showWizardDialog = true },
+            onOpenSelfTest = {
+                showSetupStatusDialog = false
+                showSelfTestDialog = true
+                if (selfTestChecks.isEmpty() && !isRunningSelfTest) {
+                    isRunningSelfTest = true
+                    coroutineScope.launch {
+                        selfTestChecks = SelfTestRunner.runAllChecks(context)
+                        isRunningSelfTest = false
+                    }
+                }
+            },
+            onOpenSafetyLog = { showSetupStatusDialog = false; requirePrivacyUnlock { showSafetyLogDialog = true } },
+            onOpenAudit = { showSetupStatusDialog = false; showPermissionsAuditDialog = true },
+            onOpenPhoneControls = { showSetupStatusDialog = false; showPhoneControlsDialog = true },
+            onOpenDryRun = {
+                showSetupStatusDialog = false
+                dryRunResults = SelfTestRunner.runDryRunParserSuite()
+                showDryRunDialog = true
+            },
+            onOpenCrashLogs = { showSetupStatusDialog = false; showCrashLogsDialog = true }
         )
+        return
     }
 
     if (showHistoryDialog) {
@@ -1392,18 +1408,21 @@ fun KriyaSetupScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                modifier = Modifier.height(72.dp),
+                containerColor = MaterialTheme.colorScheme.surface
+            ) {
                 val navItems = listOf(
-                    Triple(0, Icons.Default.PlayArrow, strings.navHome),
-                    Triple(1, Icons.Default.List, strings.navRoutines),
-                    Triple(2, Icons.Default.Build, strings.navSkills),
-                    Triple(3, Icons.Default.Star, strings.navMemory),
-                    Triple(4, Icons.Default.Settings, strings.navSettings)
+                    Triple(0, 0, strings.navHome),
+                    Triple(1, R.drawable.ic_playlist_play, strings.navRoutines),
+                    Triple(2, R.drawable.ic_bolt, strings.navSkills),
+                    Triple(3, R.drawable.ic_psychology, strings.navMemory),
+                    Triple(4, R.drawable.ic_tune, strings.navSettings)
                 )
-                navItems.forEach { (idx, icon, label) ->
+                navItems.forEach { (idx, iconRes, label) ->
                     val selected = selectedTab == idx
                     val iconScale by animateFloatAsState(
-                        targetValue = if (selected && !reduceAnimations) 1.15f else 1f,
+                        targetValue = if (selected && !reduceAnimations) 1.1f else 1f,
                         label = "nav_scale_$idx"
                     )
                     NavigationBarItem(
@@ -1415,8 +1434,30 @@ fun KriyaSetupScreen(
                                 selectedTab = idx
                             }
                         },
-                        icon = { Icon(icon, contentDescription = label, modifier = Modifier.scale(iconScale)) },
-                        label = { Text(label) }
+                        icon = {
+                            if (iconRes == 0) {
+                                Icon(Icons.Default.Home, contentDescription = label, modifier = Modifier.scale(iconScale))
+                            } else {
+                                Icon(painterResource(iconRes), contentDescription = label, modifier = Modifier.scale(iconScale).size(22.dp))
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        alwaysShowLabel = true,
+                        colors = NavigationBarItemDefaults.colors(
+                            indicatorColor = KriyaColors.Indigo.copy(alpha = 0.20f),
+                            selectedIconColor = KriyaColors.Indigo,
+                            selectedTextColor = KriyaColors.Indigo,
+                            unselectedIconColor = KriyaColors.TextTertiary,
+                            unselectedTextColor = KriyaColors.TextTertiary
+                        )
                     )
                 }
             }
@@ -1488,6 +1529,8 @@ fun KriyaSetupScreen(
                     userName = userName,
                     uiLang = uiLanguage,
                     statusLabel = if (kriyaPauseState == KriyaAccessibilityState.PAUSED) "Paused" else overallStatus,
+                    headsetLabel = activeAudioSourceLabel,
+                    hasHeadsetMic = HeadsetAudioHelper.hasAnyHeadsetMic(context),
                     orbState = homeOrbState,
                     isOrbActive = isAppForeground && isScreenOn,
                     reduceAnimations = reduceAnimations,
@@ -1513,6 +1556,18 @@ fun KriyaSetupScreen(
                         }
                     },
                     onOpenSetup = { showSetupStatusDialog = true },
+                    routines = routines,
+                    lastUsedRoutineName = lastUsedRoutine,
+                    onRunRoutine = { routine ->
+                        lastUsedRoutine = routine.name
+                        UiPrefs.setLastUsedRoutine(context, routine.name)
+                        val runIntent = Intent(context, BubbleService::class.java).apply {
+                            action = BubbleService.ACTION_RUN_ROUTINE
+                            putExtra(BubbleService.EXTRA_ROUTINE_NAME, routine.name)
+                        }
+                        ContextCompat.startForegroundService(context, runIntent)
+                        Toast.makeText(context, "Running \"${routine.name}\"", Toast.LENGTH_SHORT).show()
+                    },
                     recentTasks = historyItems,
                     onRunRecent = { item -> runHomeCommand(item.taskText) },
                     feedbackText = commandFeedback,
@@ -1819,7 +1874,7 @@ fun KriyaSetupScreen(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("Appearance & UI (Phase 6)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("Appearance & UI", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         OutlinedTextField(
                             value = userName,
                             onValueChange = {
@@ -1871,6 +1926,36 @@ fun KriyaSetupScreen(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = { onboardingDone = false }
                         ) { Text("Replay Onboarding Wizard") }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Developer mode", style = MaterialTheme.typography.bodyMedium)
+                            Switch(
+                                checked = developerMode,
+                                onCheckedChange = {
+                                    developerMode = it
+                                    UiPrefs.setDeveloperMode(context, it)
+                                }
+                            )
+                        }
+                        if (developerMode) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        dryRunResults = SelfTestRunner.runDryRunParserSuite()
+                                        showDryRunDialog = true
+                                    }
+                                ) { Text("Dry run") }
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { showCrashLogsDialog = true }
+                                ) { Text("Crash log") }
+                            }
+                        }
                     }
                 }
 
@@ -2158,7 +2243,7 @@ fun KriyaSetupScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
-                        Text("Messages by Voice (Phase 5.3)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("Messages by Voice", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2220,7 +2305,7 @@ fun KriyaSetupScreen(
                             Text("Clear message memory")
                         }
 
-                        Text("Safety & Privacy (Phase 5.4)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("Safety & Privacy", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2321,7 +2406,7 @@ fun KriyaSetupScreen(
                             onClick = { showPermissionsAuditDialog = true }
                         ) { Text("Permissions Audit") }
 
-                        Text("Backup & Restore (Phase 5.5)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("Backup & Restore", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         Text(
                             text = "Exports skills, memory, routines, aliases, settings & blocklist. Never includes messages or safety log. AI model file must be re-loaded manually.",
                             style = MaterialTheme.typography.bodySmall,

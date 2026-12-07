@@ -14,6 +14,8 @@ object UiPrefs {
     private const val KEY_UI_LANGUAGE = "ui_language"
     private const val KEY_ONBOARDING_DONE = "ui_onboarding_done"
     private const val KEY_FIRST_SUCCESS = "ui_first_success_done"
+    private const val KEY_DEVELOPER_MODE = "ui_developer_mode"
+    private const val KEY_LAST_USED_ROUTINE = "ui_last_used_routine"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -58,5 +60,19 @@ object UiPrefs {
 
     fun setFirstSuccessDone(context: Context, done: Boolean) {
         prefs(context).edit().putBoolean(KEY_FIRST_SUCCESS, done).apply()
+    }
+
+    fun isDeveloperMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DEVELOPER_MODE, false)
+
+    fun setDeveloperMode(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DEVELOPER_MODE, enabled).apply()
+    }
+
+    fun getLastUsedRoutine(context: Context): String =
+        prefs(context).getString(KEY_LAST_USED_ROUTINE, "") ?: ""
+
+    fun setLastUsedRoutine(context: Context, name: String) {
+        prefs(context).edit().putString(KEY_LAST_USED_ROUTINE, name).apply()
     }
 }

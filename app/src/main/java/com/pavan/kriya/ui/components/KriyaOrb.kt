@@ -11,10 +11,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -35,14 +40,17 @@ enum class OrbState {
 }
 
 /**
- * 60fps Canvas-drawn KriyaOrb (max 2 animated layers, zero image assets).
- * Pauses animations when [isActive] is false or [reduceAnimations] is true.
+ * 168dp Canvas-drawn KriyaOrb:
+ * - Soft outer radial glow (pulses slowly)
+ * - Core sweep gradient rotating slowly (or faster when THINKING)
+ * - Inner highlight arc
+ * - Ripple rings when LISTENING or SUCCESS
  */
 @Composable
 fun KriyaOrb(
     state: OrbState,
     modifier: Modifier = Modifier,
-    size: Dp = 136.dp,
+    size: Dp = 168.dp,
     amplitude: Float = 0.5f,
     isActive: Boolean = true,
     reduceAnimations: Boolean = false
@@ -63,10 +71,10 @@ fun KriyaOrb(
             animationSpec = infiniteRepeatable(
                 animation = tween(
                     durationMillis = when (state) {
-                        OrbState.THINKING -> 1400
-                        OrbState.LISTENING -> 900
+                        OrbState.THINKING -> 1600
+                        OrbState.LISTENING -> 1100
                         OrbState.ERROR -> 450
-                        else -> 2800
+                        else -> 8000
                     },
                     easing = LinearEasing
                 ),
@@ -75,7 +83,7 @@ fun KriyaOrb(
             label = "orb_phase"
         )
     } else {
-        androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(0.25f) }
+        remember { mutableFloatStateOf(0.25f) }
     }
 
     val stateDesc = "Kriya orb: ${state.name.lowercase()}"
@@ -105,31 +113,42 @@ fun KriyaOrb(
         }
 
         val pulseFactor = when (state) {
-            OrbState.LISTENING -> 1f + (0.08f + amplitude.coerceIn(0f, 1f) * 0.14f) * sin(phase * Math.PI * 2).toFloat()
-            OrbState.SUCCESS -> 1f + 0.14f * phase
-            OrbState.IDLE -> 1f + 0.05f * sin(phase * Math.PI * 2).toFloat()
+            OrbState.LISTENING -> 1f + (0.06f + amplitude.coerceIn(0f, 1f) * 0.10f) * sin(phase * Math.PI * 2).toFloat()
+            OrbState.IDLE -> 1f + 0.04f * sin(phase * Math.PI * 2).toFloat()
             else -> 1f
         }
 
-        // Layer 1: Soft outer glow / ripple
+        // Layer 1: Soft outer radial glow
         val glowAlpha = when (state) {
-            OrbState.PAUSED -> 0.14f
-            OrbState.SUCCESS -> (0.45f * (1f - phase)).coerceAtLeast(0.15f)
-            else -> 0.35f
+            OrbState.PAUSED -> 0.12f
+            OrbState.IDLE -> 0.22f + 0.14f * ((sin(phase * Math.PI * 2).toFloat() + 1f) / 2f)
+            OrbState.SUCCESS -> (0.45f * (1f - phase)).coerceAtLeast(0.18f)
+            else -> 0.36f
         }
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(coreColors.last().copy(alpha = glowAlpha), Color.Transparent),
                 center = center,
-                radius = radius * 1.0f * pulseFactor
+                radius = radius * pulseFactor
             ),
             radius = radius * pulseFactor,
             center = center
         )
 
-        // Layer 2: Core gradient sphere (rotating swirl when THINKING)
-        val coreRadius = radius * 0.68f * (if (state == OrbState.LISTENING) pulseFactor else 1f)
-        val rotationDeg = if (state == OrbState.THINKING && shouldAnimate) phase * 360f else 0f
+        // Ripple rings when LISTENING or SUCCESS
+        if (state == OrbState.LISTENING || state == OrbState.SUCCESS) {
+            val rippleRadius = radius * (0.68f + 0.30f * phase)
+            drawCircle(
+                color = coreColors.last().copy(alpha = (1f - phase) * 0.45f),
+                radius = rippleRadius,
+                center = center,
+                style = Stroke(width = 2.dp.toPx())
+            )
+        }
+
+        // Layer 2: Core sweep gradient rotating slowly + inner highlight arc
+        val coreRadius = radius * 0.62f * (if (state == OrbState.LISTENING) pulseFactor else 1f)
+        val rotationDeg = if (shouldAnimate) phase * 360f else 0f
         rotate(degrees = rotationDeg, pivot = center) {
             drawCircle(
                 brush = Brush.sweepGradient(
@@ -140,5 +159,16 @@ fun KriyaOrb(
                 center = center
             )
         }
+
+        val arcRadius = coreRadius * 0.78f
+        drawArc(
+            color = Color.White.copy(alpha = if (state == OrbState.PAUSED) 0.15f else 0.45f),
+            startAngle = -135f,
+            sweepAngle = 70f,
+            useCenter = false,
+            topLeft = Offset(center.x - arcRadius, center.y - arcRadius),
+            size = Size(arcRadius * 2f, arcRadius * 2f),
+            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+        )
     }
 }

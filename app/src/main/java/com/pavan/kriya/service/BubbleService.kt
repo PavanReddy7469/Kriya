@@ -18,6 +18,8 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -777,14 +779,14 @@ class BubbleService : Service() {
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(20), dp(20), dp(20), dp(20))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor("#1E1B4B"))
-                setStroke(dp(1), Color.parseColor("#6366F1"))
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.parseColor("#F20E1020"))
+                setStroke(dp(1), Color.parseColor("#1AFFFFFF"))
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(12).toFloat()
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -792,51 +794,138 @@ class BubbleService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val miniOrb = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    Color.parseColor("#6366F1"),
+                    Color.parseColor("#8B5CF6"),
+                    Color.parseColor("#22D3EE")
+                )
+            ).apply {
+                shape = GradientDrawable.OVAL
+            }
+        }
+        headerRow.addView(miniOrb, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
+
         val titleText = TextView(this).apply {
-            text = "Kriya Offline Agent"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            text = "Kriya"
+            setTextColor(Color.parseColor("#F5F6FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val isPausedNow = SettingsStore.isKriyaPaused(this)
+        val statusChip = TextView(this).apply {
+            text = if (isPausedNow) "Paused" else "Ready"
+            setTextColor(Color.parseColor(if (isPausedNow) "#8A8FB5" else "#22C55E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor(if (isPausedNow) "#268A8FB5" else "#2622C55E"))
+            }
         }
 
         val closeBtn = Button(this).apply {
             text = "✕"
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#B4B8D6"))
             setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener { removePanel() }
         }
         headerRow.addView(titleText)
-        headerRow.addView(closeBtn)
+        headerRow.addView(statusChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        headerRow.addView(closeBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
         panel.addView(headerRow)
 
         val statusText = TextView(this).apply {
-            text = "Try: \"set alarm 6am\", \"call amma\", \"open YouTube\", \"WhatsApp Ravi hi\""
-            setTextColor(Color.parseColor("#C7D2FE"))
+            text = ""
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#B4B8D6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(4))
         }
         panel.addView(statusText)
 
-        val inputBox = EditText(this).apply {
-            hint = "Type a command..."
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            isSingleLine = true
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        val pillRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(4), dp(6), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#312E81"))
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.parseColor("#161A33"))
+                setStroke(dp(1), Color.parseColor("#1AFFFFFF"))
             }
         }
+
+        val inputBox = EditText(this).apply {
+            hint = "call amma"
+            setHintTextColor(Color.parseColor("#8A8FB5"))
+            setTextColor(Color.parseColor("#F5F6FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            isSingleLine = true
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(4), dp(8), dp(8), dp(8))
+        }
+        serviceScope.launch {
+            val hints = listOf("call amma", "flashlight on", "6 గంటలకు అలారం పెట్టు", "read my new messages")
+            var idx = 0
+            while (isPanelVisible) {
+                if (inputBox.text.isNullOrEmpty()) {
+                    inputBox.hint = hints[idx % hints.size]
+                    idx++
+                }
+                delay(2500L)
+            }
+        }
+        pillRow.addView(inputBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val morphBtn = Button(this).apply {
+            text = "🎤"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#6366F1"))
+            }
+        }
+        pillRow.addView(morphBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
+
         panel.addView(
-            inputBox,
+            pillRow,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+                dp(56)
+            ).apply { topMargin = dp(12) }
+        )
+
+        val headsetChip = TextView(this).apply {
+            setTextColor(Color.parseColor("#B4B8D6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#161A33"))
+            }
+        }
+        fun refreshHeadsetChip(source: HeadsetSource) {
+            headsetChip.text = when (source) {
+                is HeadsetSource.Wired -> "🎧 Wired"
+                is HeadsetSource.Bluetooth -> "🎧 Bluetooth"
+                is HeadsetSource.None -> "🎧 None"
+            }
+        }
+        refreshHeadsetChip(HeadsetAudioHelper.getActiveSource(this))
+        onHeadsetChangedUi = { source -> refreshHeadsetChip(source) }
+        panel.addView(
+            headsetChip,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
         )
 
         val confirmRow = LinearLayout(this).apply {
@@ -1244,7 +1333,14 @@ class BubbleService : Service() {
             statusText.text = "Cancelled."
         }
 
-        runBtn.setOnClickListener { submitCommand() }
+        inputBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                morphBtn.text = if (s.isNullOrBlank()) "🎤" else "➤"
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
         inputBox.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 submitCommand()
@@ -1254,35 +1350,27 @@ class BubbleService : Service() {
             }
         }
 
-        val micBtn = Button(this).apply {
-            fun refreshHeadsetUi(source: HeadsetSource) {
-                val hasHeadset = source !is HeadsetSource.None
-                isEnabled = hasHeadset
-                text = when (source) {
-                    is HeadsetSource.Wired -> "🎤 Voice (Wired)"
-                    is HeadsetSource.Bluetooth -> "🎤 Voice (BT)"
-                    is HeadsetSource.None -> "Plug in earphones for voice"
+        morphBtn.setOnClickListener {
+            val hasText = !inputBox.text.isNullOrBlank()
+            if (hasText) {
+                submitCommand()
+            } else {
+                if (!HeadsetAudioHelper.hasAnyHeadsetMic(this@BubbleService)) {
+                    statusText.visibility = View.VISIBLE
+                    statusText.text = "No headset – type instead"
+                    return@setOnClickListener
                 }
-                setTextColor(Color.WHITE)
-                setBackgroundColor(
-                    Color.parseColor(if (hasHeadset) "#6D28D9" else "#475569")
-                )
-            }
-            refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
-            onHeadsetChangedUi = { source -> refreshHeadsetUi(source) }
-
-            setOnClickListener {
                 if (speechHelper.isListening()) {
                     speechHelper.stop()
                     voiceFeedback.playEndChime()
                     HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
-                    refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
+                    morphBtn.text = "🎤"
                     return@setOnClickListener
                 }
                 HeadsetAudioHelper.preferHeadsetMic(this@BubbleService)
                 voiceFeedback.playStartChime()
-                text = "Listening…"
-                statusText.text = "Listening (${SettingsStore.getVoiceLanguage(this@BubbleService)})…"
+                statusText.visibility = View.VISIBLE
+                statusText.text = "Listening…"
                 speechHelper.startListening(
                     onPartial = { partial ->
                         inputBox.setText(partial)
@@ -1291,7 +1379,6 @@ class BubbleService : Service() {
                     onFinal = { finalText ->
                         voiceFeedback.playEndChime()
                         HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
-                        refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
                         inputBox.setText(finalText)
                         inputBox.setSelection(finalText.length)
                         voiceFeedback.speak("Okay")
@@ -1300,7 +1387,7 @@ class BubbleService : Service() {
                     onError = { err ->
                         voiceFeedback.playEndChime()
                         HeadsetAudioHelper.clearPreferredMic(this@BubbleService)
-                        refreshHeadsetUi(HeadsetAudioHelper.getActiveSource(this@BubbleService))
+                        statusText.visibility = View.VISIBLE
                         statusText.text = err
                         voiceFeedback.speak(err)
                     }
@@ -1308,100 +1395,94 @@ class BubbleService : Service() {
             }
         }
 
-        panel.addView(
-            micBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        )
-        panel.addView(
-            runBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(6)
-            }
-        )
-
-        val agentRow = LinearLayout(this).apply {
+        val chipsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(10), 0, 0)
         }
 
-        val runAgentBtn = Button(this).apply {
-            text = "Run Agent Task"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#0D9488"))
-            setOnClickListener { submitCommand() }
-        }
-
-        val teachBtn = Button(this).apply {
-            text = "Teach Kriya"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#7C3AED"))
-            setOnClickListener {
-                val acc = KriyaAccessibilityService.instance
-                if (acc == null) {
-                    statusText.text = "Enable Accessibility Service first"
-                    return@setOnClickListener
+        fun makeIconChip(label: String, onClick: () -> Unit): Button {
+            return Button(this).apply {
+                text = label
+                setTextColor(Color.parseColor("#F5F6FF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(16).toFloat()
+                    setColor(Color.parseColor("#161A33"))
+                    setStroke(dp(1), Color.parseColor("#1AFFFFFF"))
                 }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val teachChip = makeIconChip("Teach") {
+            val acc = KriyaAccessibilityService.instance
+            if (acc == null) {
+                statusText.visibility = View.VISIBLE
+                statusText.text = "Enable Accessibility Service first"
+            } else {
                 removePanel()
                 startTeachModeOverlay(acc)
             }
         }
+        val routinesChip = makeIconChip("Routines") {
+            removePanel()
+            val i = Intent(this@BubbleService, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(i)
+        }
+        val pauseChip = makeIconChip(if (isPausedNow) "Resume" else "Pause") {
+            if (SettingsStore.isKriyaPaused(this)) {
+                KriyaPauseManager.resume(this)
+            } else {
+                KriyaPauseManager.pause(this)
+            }
+            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
+            removePanel()
+        }
 
-        val dumpScreenBtn = Button(this).apply {
-            text = "Dump Screen"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#475569"))
-            setOnClickListener {
+        chipsRow.addView(teachChip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        chipsRow.addView(routinesChip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        chipsRow.addView(pauseChip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(chipsRow)
+
+        if (com.pavan.kriya.ui.UiPrefs.isDeveloperMode(this)) {
+            val dumpChip = makeIconChip("Dump Screen") {
                 removePanel()
                 serviceScope.launch {
                     delay(600L)
                     val snapshot = ScreenReader.dumpToLogcat(KriyaAccessibilityService.instance)
                     val pkg = snapshot.packageName.ifEmpty { "none" }
-                    val msg = "Dumped $pkg (${snapshot.nodes.size} nodes) to Logcat"
                     showCommandPanel()
-                    Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(applicationContext, "Dumped $pkg (${snapshot.nodes.size} nodes)", Toast.LENGTH_SHORT).show()
                 }
             }
+            panel.addView(
+                dumpChip,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                }
+            )
         }
 
-        agentRow.addView(
-            runAgentBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
-                marginEnd = dp(4)
-            }
-        )
-        agentRow.addView(
-            dumpScreenBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
-            }
-        )
-
-        panel.addView(agentRow)
-        panel.addView(
-            teachBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        )
         panel.addView(confirmRow)
         panel.addView(simRow)
 
+        val panelWidthPx = minOf(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            dp(360)
+        )
         val params = WindowManager.LayoutParams(
-            dp(320),
+            panelWidthPx,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
-            y = dp(32)
+            y = dp(48)
             @Suppress("DEPRECATION")
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }

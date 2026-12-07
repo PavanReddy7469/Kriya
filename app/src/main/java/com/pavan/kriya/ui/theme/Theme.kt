@@ -17,32 +17,58 @@ import androidx.compose.ui.unit.sp
 import com.pavan.kriya.R
 
 object KriyaColors {
-    val Indigo = Color(0xFF4F46E5)
+    val Background = Color(0xFF05060F)
+    val Surface = Color(0xFF0E1020)
+    val SurfaceHigh = Color(0xFF161A33)
+    val Outline = Color(0x1AFFFFFF) // white at 10%
+
+    val Indigo = Color(0xFF6366F1)
     val Violet = Color(0xFF8B5CF6)
     val Cyan = Color(0xFF22D3EE)
-    val Amber = Color(0xFFF59E0B)
     val Green = Color(0xFF22C55E)
+    val Amber = Color(0xFFF59E0B)
     val Red = Color(0xFFEF4444)
-    val AmoledBlack = Color(0xFF000000)
-    val DarkSurface = Color(0xFF0B0E17)
-    val DarkSurfaceVariant = Color(0xFF141826)
-    val LightBackground = Color(0xFFF6F7FB)
+
+    val TextPrimary = Color(0xFFF5F6FF)
+    val TextSecondary = Color(0xFFB4B8D6)
+    val TextTertiary = Color(0xFF8A8FB5)
+
+    // Light theme equivalents
+    val LightBackground = Color(0xFFF5F6FC)
     val LightSurface = Color(0xFFFFFFFF)
+    val LightSurfaceHigh = Color(0xFFE8EAF6)
+    val LightOutline = Color(0x1A0F172A)
+    val LightTextPrimary = Color(0xFF0F172A)
+    val LightTextSecondary = Color(0xFF475569)
+    val LightTextTertiary = Color(0xFF64748B)
 }
 
-private val AmoledDarkColors = darkColorScheme(
+object KriyaDimens {
+    val ScreenMargin = 20.dp
+    val CardPadding = 16.dp
+    val SectionGap = 24.dp
+    val GridGap = 8.dp
+    val ChipRadius = 16.dp
+    val CardRadius = 24.dp
+    val PanelRadius = 28.dp
+    val PillRadius = 28.dp
+    val MinTouchTarget = 48.dp
+}
+
+private val DarkColors = darkColorScheme(
     primary = KriyaColors.Indigo,
     onPrimary = Color.White,
     secondary = KriyaColors.Violet,
     onSecondary = Color.White,
     tertiary = KriyaColors.Cyan,
     onTertiary = Color(0xFF042F2E),
-    background = KriyaColors.AmoledBlack,
-    onBackground = Color(0xFFF8FAFC),
-    surface = KriyaColors.DarkSurface,
-    onSurface = Color(0xFFF8FAFC),
-    surfaceVariant = KriyaColors.DarkSurfaceVariant,
-    onSurfaceVariant = Color(0xFF94A3B8),
+    background = KriyaColors.Background,
+    onBackground = KriyaColors.TextPrimary,
+    surface = KriyaColors.Surface,
+    onSurface = KriyaColors.TextPrimary,
+    surfaceVariant = KriyaColors.SurfaceHigh,
+    onSurfaceVariant = KriyaColors.TextSecondary,
+    outline = KriyaColors.Outline,
     error = KriyaColors.Red
 )
 
@@ -54,11 +80,12 @@ private val LightColors = lightColorScheme(
     tertiary = Color(0xFF0891B2),
     onTertiary = Color.White,
     background = KriyaColors.LightBackground,
-    onBackground = Color(0xFF0F172A),
+    onBackground = KriyaColors.LightTextPrimary,
     surface = KriyaColors.LightSurface,
-    onSurface = Color(0xFF0F172A),
-    surfaceVariant = Color(0xFFE2E8F0),
-    onSurfaceVariant = Color(0xFF475569),
+    onSurface = KriyaColors.LightTextPrimary,
+    surfaceVariant = KriyaColors.LightSurfaceHigh,
+    onSurfaceVariant = KriyaColors.LightTextSecondary,
+    outline = KriyaColors.LightOutline,
     error = KriyaColors.Red
 )
 
@@ -70,69 +97,78 @@ val KriyaFontFamily = FontFamily(
     Font(R.font.noto_sans_telugu, FontWeight.Normal)
 )
 
-// Generous line heights so Telugu vowel signs and subscripts never clip
+// Type scale: 1.4x line height, normal letter spacing, nothing below 12sp
 val KriyaTypography = Typography(
     headlineMedium = TextStyle(
         fontFamily = KriyaFontFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 36.sp
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 28.sp,
+        lineHeight = 39.sp,
+        letterSpacing = 0.sp
     ),
     titleLarge = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 20.sp,
-        lineHeight = 30.sp
+        fontSize = 18.sp,
+        lineHeight = 25.sp,
+        letterSpacing = 0.sp
     ),
     titleMedium = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 17.sp,
-        lineHeight = 26.sp
+        fontSize = 18.sp,
+        lineHeight = 25.sp,
+        letterSpacing = 0.sp
     ),
     titleSmall = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 22.sp
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+        letterSpacing = 0.sp
     ),
     bodyLarge = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 16.sp,
-        lineHeight = 26.sp
+        lineHeight = 22.sp,
+        letterSpacing = 0.sp
     ),
     bodyMedium = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 22.sp
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+        letterSpacing = 0.sp
     ),
     bodySmall = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        lineHeight = 20.sp
+        lineHeight = 17.sp,
+        letterSpacing = 0.sp
     ),
     labelLarge = TextStyle(
         fontFamily = KriyaFontFamily,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Medium,
         fontSize = 14.sp,
-        lineHeight = 20.sp
+        lineHeight = 20.sp,
+        letterSpacing = 0.sp
     ),
     labelMedium = TextStyle(
         fontFamily = KriyaFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
-        lineHeight = 18.sp
+        lineHeight = 17.sp,
+        letterSpacing = 0.sp
     )
 )
 
 val KriyaShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(24.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    small = RoundedCornerShape(KriyaDimens.ChipRadius),
+    medium = RoundedCornerShape(KriyaDimens.CardRadius),
+    large = RoundedCornerShape(KriyaDimens.CardRadius),
+    extraLarge = RoundedCornerShape(KriyaDimens.PanelRadius)
 )
 
 @Composable
@@ -140,7 +176,7 @@ fun KriyaTheme(
     darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) AmoledDarkColors else LightColors
+    val colorScheme = if (darkTheme) DarkColors else LightColors
     MaterialTheme(
         colorScheme = colorScheme,
         typography = KriyaTypography,

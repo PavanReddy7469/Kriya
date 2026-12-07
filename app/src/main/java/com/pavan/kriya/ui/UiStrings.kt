@@ -27,7 +27,8 @@ data class UiStrings(
         fun forLang(lang: String): UiStrings = if (lang == "te") TELUGU else ENGLISH
 
         fun greeting(lang: String, userName: String, hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)): String {
-            val nameSuffix = if (userName.isNotBlank()) ", $userName" else ""
+            val firstName = userName.trim().split(Regex("""\s+""")).firstOrNull().orEmpty()
+            val nameSuffix = if (firstName.isNotBlank()) ", $firstName" else ""
             return if (lang == "te") {
                 val base = when (hourOfDay) {
                     in 5..11 -> "శుభోదయం"
